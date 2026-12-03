@@ -143,7 +143,6 @@ export default function BotPanel({
     const [notice, setNotice] = useState<string | null>(null);
     const [universe, setUniverse] = useState<string | null>(null);
     const [errors, setErrors] = useState<string[]>([]);
-    const [realConfirmed, setRealConfirmed] = useState(false);
 
     const universeGroups = markets.groups.filter((g) => g.market !== "current");
 
@@ -172,8 +171,7 @@ export default function BotPanel({
         ws.status === "connected" &&
         !!currency &&
         !running &&
-        !blocked &&
-        (accountType === "demo" || realConfirmed);
+        !blocked;
 
     useEffect(() => {
         onRunningChange?.(running);
@@ -310,7 +308,7 @@ export default function BotPanel({
                         />
 
                         <span>
-                            Auto-select: watch several markets and trade on the cheapest one each time.
+                            Multi-market auto-select: scan several markets and choose a candidate automatically. The bot itself places trades automatically after you press Start bot.
 
                             <span className="block text-xs text-slate-500">
                                 It compares Deriv's price on each market. It cannot predict which way a market will move.
@@ -538,25 +536,6 @@ export default function BotPanel({
 
             </div>
 
-            {accountType === "real" && (
-
-                <label className="mt-4 flex items-start gap-2 text-sm text-red-700">
-
-                    <input
-                        type="checkbox"
-                        checked={realConfirmed}
-                        onChange={(e) => setRealConfirmed(e.target.checked)}
-                        className="mt-1"
-                    />
-
-                    <span>
-                        I understand this account uses real money and the bot can lose it.
-                        I have tested these settings on a demo account first.
-                    </span>
-
-                </label>
-
-            )}
 
             {notice && (
                 <p role="status" className="mt-4 text-xs text-slate-600">
@@ -587,7 +566,7 @@ export default function BotPanel({
                     {ws.status !== "connected"
                         ? "Connect to Deriv first"
                         : blocked
-                            ? "Manual trade in progress"
+                            ? "Trading not authorized"
                             : "Start bot"}
                 </button>
 
