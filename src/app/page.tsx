@@ -311,12 +311,12 @@ export default function DerivBotPage() {
                     Gateway
                   </dt>
                   <dd
-                    className={`mt-1 font-mono font-semibold flex items-center gap-2 ${STATUS[ws.status].className}`}
+                    className={`mt-1 font-mono font-semibold flex items-center gap-2 ${(STATUS[ws.status] ?? STATUS.disconnected).className}`}
                   >
                     <span
-                      className={`h-2 w-2 rounded-full ${STATUS[ws.status].dotClass}`}
+                      className={`h-2 w-2 rounded-full ${(STATUS[ws.status] ?? STATUS.disconnected).dotClass}`}
                     />
-                    {STATUS[ws.status].label}
+                    {(STATUS[ws.status] ?? STATUS.disconnected).label}
                   </dd>
                 </div>
 

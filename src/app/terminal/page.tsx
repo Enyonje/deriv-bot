@@ -408,9 +408,9 @@ export default function DerivBotPage() {
                 </dt>
 
                 <dd
-                  className={`font-semibold font-mono ${STATUS[ws.status].className}`}
+                  className={`font-semibold font-mono ${(STATUS[ws.status] ?? STATUS.disconnected).className}`}
                 >
-                  {STATUS[ws.status].label}
+                  {(STATUS[ws.status] ?? STATUS.disconnected).label}
                 </dd>
               </div>
 
