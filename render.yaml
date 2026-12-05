@@ -1,0 +1,26 @@
+databases:
+  - name: deriv-bot-db
+    plan: basic-256mb
+    databaseName: derivbot
+    user: derivbot
+
+services:
+  - type: worker
+    name: deriv-bot-worker
+    runtime: node
+    plan: starter
+    buildCommand: npm install
+    startCommand: npm run worker:start
+    envVars:
+      - key: DATABASE_URL
+        fromDatabase:
+          name: deriv-bot-db
+          property: connectionString
+      - key: WORKER_ENCRYPTION_KEY
+        sync: false
+      - key: DERIV_API_BASE
+        value: https://api.derivws.com
+      - key: DERIV_ALLOW_REAL
+        value: "false"
+      - key: NODE_VERSION
+        value: 22.16.0

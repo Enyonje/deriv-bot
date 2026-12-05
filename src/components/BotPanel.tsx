@@ -115,7 +115,7 @@ export default function BotPanel({
 }) {
     const currency = ws.balance?.currency || null;
 
-    const { snapshot, start, stop } = useTradingBot({
+    const { snapshot, start, stop, remoteError } = useTradingBot({
         status: ws.status,
         currency,
         symbol,
@@ -208,7 +208,7 @@ export default function BotPanel({
         };
     };
 
-    function handleStart() {
+    async function handleStart() {
         setNotice(null);
         setErrors([]);
 
@@ -236,7 +236,7 @@ export default function BotPanel({
             };
         }
 
-        setErrors(start(parsed, mode));
+        setErrors(await start(parsed, mode));
     }
 
     function handleResetEvidence() {
@@ -280,8 +280,7 @@ export default function BotPanel({
 
             <p className="text-xs text-slate-500 mb-4">
                 Demonstrates automated execution and risk controls.
-                Markets are random or highly efficient, so no setting can
-                promise a win rate. Results here say nothing about future profitability.
+                No system can guarantee a 70% win rate. Validate every strategy with out-of-sample paper trading; the target is a measured benchmark, not a promise.
             </p>
 
             {haltReason && (
@@ -537,6 +536,7 @@ export default function BotPanel({
             </div>
 
 
+            {remoteError && <div className="mb-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">Remote worker: {remoteError}</div>}
             {notice && (
                 <p role="status" className="mt-4 text-xs text-slate-600">
                     {notice}
@@ -582,10 +582,10 @@ export default function BotPanel({
             </div>
 
             <p className="mt-2 text-xs text-slate-500">
-                The bot runs in this browser tab. Keep it open while trading.
-                A trade already placed always settles on Deriv.
-                Single-market mode uses tick contracts, which some markets don't offer;
-                it halts after repeated rejections.
+                {process.env.NEXT_PUBLIC_REMOTE_TRADING === "true"
+                    ? "Remote mode: the Render worker manages the Deriv session, so this browser may close after the worker reports Running. Keep the worker and database deployed. A process restart fails closed and requires a manual restart."
+                    : "Local mode: the bot runs in this browser tab. Keep it open while trading."}
+                {" "}A trade already placed settles on Deriv. Single-market mode uses tick contracts, which some markets do not offer; repeated rejections halt the bot.
             </p>
 
             <dl className="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
@@ -727,12 +727,12 @@ export default function BotPanel({
                 <section className="mt-6">
 
                     <h3 className="text-sm font-semibold text-slate-700 mb-1">
-                        Strategy paper results
+                        Adaptive learning & strategy performance
                     </h3>
 
                     {evidenceNote && (
                         <p className="mb-2 text-xs text-slate-600">
-                            {evidenceNote}
+                            {evidenceNote} Verified live settlements are tracked separately and included in the strategy evidence; each completed trade is saved immediately.
                         </p>
                     )}
 
@@ -744,7 +744,9 @@ export default function BotPanel({
                                 <tr>
                                     <th className="py-1 pr-3">Market</th>
                                     <th className="py-1 pr-3">Strategy</th>
-                                    <th className="py-1 pr-3">Paper trades</th>
+                                    <th className="py-1 pr-3">Evidence</th>
+                                    <th className="py-1 pr-3">Live trades</th>
+                                    <th className="py-1 pr-3">Live wins</th>
                                     <th className="py-1 pr-3">Win rate</th>
                                     <th className="py-1 pr-3">Cautious</th>
                                     <th className="py-1">Status</th>
@@ -770,6 +772,14 @@ export default function BotPanel({
 
                                         <td className="py-1 pr-3 tabular-nums">
                                             {r.n}
+                                        </td>
+
+                                        <td className="py-1 pr-3 tabular-nums">
+                                            {r.liveTrades ?? 0}
+                                        </td>
+
+                                        <td className="py-1 pr-3 tabular-nums">
+                                            {r.liveWins ?? 0}
                                         </td>
 
                                         <td className="py-1 pr-3 tabular-nums">

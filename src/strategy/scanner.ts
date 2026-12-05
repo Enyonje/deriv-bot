@@ -68,7 +68,9 @@ export interface Candidate {
     reason: string;
     call: Quote | null;
     put: Quote | null;
-    /** Adaptive mode: which strategy produced the signal and how much paper evidence backs it. */
+    /** Strategy identity is carried through execution so its settled outcome updates that strategy. */
+    strategyId?: string;
+    /** Adaptive mode: which strategy produced the signal and how much evidence backs it. */
     strategyLabel?: string;
     lowerPct?: number | null;
     sample?: number;

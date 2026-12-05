@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type FormEvent } from "react";
 import BotPanel from "../../components/BotPanel";
 import QuoteBoard from "../../components/QuoteBoard";
 import AgentInsightPanel from "../../components/AgentInsightPanel";
+import LiveMarketChart from "../../components/LiveMarketChart";
 import { useDerivAccount } from "../../hooks/useDerivAccount";
 import {
   useDerivWebSocket,
@@ -528,6 +529,7 @@ export default function DerivBotPage() {
       {/* Trading components */}
       {account && (
         <div className="w-full max-w-2xl space-y-6">
+          <LiveMarketChart symbol={ws.symbol ?? account.symbol} prices={ws.priceHistory} />
           <AgentInsightPanel symbol={ws.symbol ?? account.symbol} prices={ws.priceHistory} />
           <QuoteBoard
             ws={ws}

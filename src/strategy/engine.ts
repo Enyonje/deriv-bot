@@ -23,6 +23,8 @@ export interface TradeRecord {
     contractId: number | null;
     openedAt: number;
     side: Side;
+    /** Strategy that generated the trade, when running the adaptive scanner. */
+    strategyId?: string;
     stake: number;
     buyPrice: number | null;
     profit: number | null;
@@ -50,6 +52,9 @@ export interface StrategyRow {
     label: string;
     n: number;
     wins: number;
+    /** Broker-confirmed settlements only; excludes paper observations. */
+    liveTrades?: number;
+    liveWins?: number;
     winRatePct: number | null;
     lowerPct: number | null;
     status: "collecting" | "qualified" | "below_breakeven";

@@ -27,9 +27,33 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
     const [snapshot, setSnapshot] = useState<BotSnapshot>(EMPTY_SNAPSHOT);
     const engineRef = useRef<BotEngine | null>(null);
     const prevStatus = useRef<ConnectionStatus>(status);
+    const [remoteError, setRemoteError] = useState<string | null>(null);
+    const remoteMode = process.env.NEXT_PUBLIC_REMOTE_TRADING === "true";
 
     // Feed every socket message to the engine.
     useEffect(() => addMessageListener((msg) => engineRef.current?.handleMessage(msg)), [addMessageListener]);
+
+    // In remote mode the Render worker owns the Deriv socket and engine. The browser only observes state.
+    useEffect(() => {
+        if (!remoteMode) return;
+        let active = true;
+        const refresh = async () => {
+            try {
+                const response = await fetch("/api/worker", { cache: "no-store" });
+                const data = await response.json();
+                if (!response.ok) throw new Error(data.error || "Could not read worker status.");
+                if (active && data.snapshot && typeof data.snapshot === "object") setSnapshot(data.snapshot as BotSnapshot);
+                if (active && data.status === "error") setRemoteError(data.logs?.slice(-1)[0] || "The Render worker could not start the session.");
+                else if (active && data.status === "interrupted") setRemoteError("The worker restarted and halted safely. Review open contracts in Deriv before starting again.");
+                else if (active) setRemoteError(null);
+            } catch (error) {
+                if (active) setRemoteError(error instanceof Error ? error.message : "Worker status unavailable.");
+            }
+        };
+        void refresh();
+        const timer = setInterval(() => void refresh(), 2500);
+        return () => { active = false; clearInterval(timer); };
+    }, [remoteMode]);
 
     // Tell the engine about connection drops and recoveries.
     useEffect(() => {
@@ -43,12 +67,29 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
 
     /** Returns a list of problems; empty means the bot started. */
     const start = useCallback(
-        (settings: BotSettings, auto?: AutoMode): string[] => {
+        async (settings: BotSettings, auto?: AutoMode): Promise<string[]> => {
             const errors = [...validateSettings(settings), ...(auto ? validateScanSettings(auto.scan) : [])];
             if (auto && auto.symbols.length === 0) errors.push("No tradable markets were found in that category.");
             if (errors.length) return errors;
-            if (status !== "connected") return ["Connect to Deriv first."];
+            // Both local engines require a non-null account currency. Narrow it before
+            // constructing ScanEngine/TradingEngine and before sending remote settings.
             if (!currency) return ["Waiting for the account currency from Deriv. Try again in a moment."];
+            if (remoteMode) {
+                if (status !== "connected") return ["Connect to Deriv first."];
+                try {
+                    setRemoteError(null);
+                    const response = await fetch("/api/worker", {
+                        method: "POST", headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({ settings, scan: auto?.scan, symbols: auto?.symbols, currency }),
+                    });
+                    const data = await response.json();
+                    if (!response.ok) return [data.error || "Could not start the remote worker."];
+                    setSnapshot((current) => ({ ...current, phase: "warming_up", haltReason: null, decision: "Remote Render worker is starting." }));
+                    return [];
+                } catch (error) {
+                    return [error instanceof Error ? error.message : "Remote worker unavailable."];
+                }
+            }
             if (engineRef.current?.isActive) return ["The bot is already running."];
 
             const base = { settings, currency, send, log, onChange: setSnapshot };
@@ -72,10 +113,19 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
             engine.start();
             return [];
         },
-        [status, currency, symbol, send, log],
+        [status, currency, symbol, send, log, remoteMode],
     );
 
-    const stop = useCallback(() => engineRef.current?.stop(), []);
+    const stop = useCallback(() => {
+        if (remoteMode) {
+            void fetch("/api/worker", { method: "DELETE" }).then(async (response) => {
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) setRemoteError(data.error || "Could not stop the remote worker.");
+            }).catch((error) => setRemoteError(error instanceof Error ? error.message : "Worker unavailable."));
+            return;
+        }
+        engineRef.current?.stop();
+    }, [remoteMode]);
 
-    return { snapshot, start, stop };
+    return { snapshot, start, stop, remoteError };
 }

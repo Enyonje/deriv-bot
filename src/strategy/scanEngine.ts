@@ -137,7 +137,7 @@ export class ScanEngine implements BotEngine {
     private get evidenceNote(): string {
         const s = this.deps.scan;
         return (
-            `A strategy may trade a market only after ${s.minShadowTrades}+ paper trades there with a cautious win rate ` +
+            `A strategy may trade a market only after ${s.minShadowTrades}+ combined paper/live observations there with a cautious win rate ` +
             `(z=${this.z.toFixed(2)}, ${s.confidencePct}% confidence corrected for ` +
             `${this.deps.symbols.length * ALL_STRATEGY_IDS.length} comparisons) above ${s.breakevenPct}%` +
             (s.requireEvidence ? "." : ". Evidence is NOT required in this run (explore mode).")
@@ -153,7 +153,8 @@ export class ScanEngine implements BotEngine {
                 const st = this.shadow.stats(keyOf(symbol, id), this.z);
                 const status: StrategyRow["status"] =
                     st.n < s.minShadowTrades ? "collecting" : (st.lowerPct ?? 0) > s.breakevenPct ? "qualified" : "below_breakeven";
-                rows.push({ symbol, strategyId: id, label: STRATEGY_LABELS[id], n: st.n, wins: st.wins, winRatePct: st.winRatePct, lowerPct: st.lowerPct, status });
+                const live = this.shadow.liveSample(keyOf(symbol, id));
+                rows.push({ symbol, strategyId: id, label: STRATEGY_LABELS[id], n: st.n, wins: st.wins, liveTrades: live.n, liveWins: live.wins, winRatePct: st.winRatePct, lowerPct: st.lowerPct, status });
             }
         }
         const rank = (r: StrategyRow) => (r.status === "qualified" ? 2 : r.n > 0 ? 1 : 0);
@@ -509,6 +510,7 @@ export class ScanEngine implements BotEngine {
                 side: info.side,
                 strength: info.strength,
                 reason: info.reason,
+                strategyId: info.strategyId,
                 call: null,
                 put: null,
                 ...(this.adaptive
@@ -624,6 +626,7 @@ export class ScanEngine implements BotEngine {
             contractId: null,
             openedAt: this.now(),
             side: chosen.side,
+            strategyId: chosen.strategyId,
             stake,
             buyPrice: null,
             profit: null,
@@ -749,6 +752,15 @@ export class ScanEngine implements BotEngine {
                     "breakeven";
         this.risk.recordResult(profit);
 
+        // Learn from the broker-confirmed result, not a guessed outcome. Update the exact
+        // market/strategy pair and persist immediately so a refresh does not lose learning.
+        if (this.adaptive && trade.strategyId && this.shadow.recordLiveResult(keyOf(trade.symbol, trade.strategyId), profit)) {
+            this.saveShadow();
+            const learned = this.shadow.stats(keyOf(trade.symbol, trade.strategyId), this.z);
+            const live = this.shadow.liveSample(keyOf(trade.symbol, trade.strategyId));
+            this.deps.log(`🧠 Learning updated: ${STRATEGY_LABELS[trade.strategyId as StrategyId] ?? trade.strategyId} on ${trade.symbol} — ${live.wins}/${live.n} verified live wins; combined evidence ${learned.wins}/${learned.n} (${learned.winRatePct?.toFixed(1) ?? "—"}%, cautious lower bound ${learned.lowerPct?.toFixed(1) ?? "—"}%).`);
+        }
+
         const stat = this.symbolStats.get(trade.symbol);
         if (stat) {
             stat.trades++;
@@ -757,7 +769,7 @@ export class ScanEngine implements BotEngine {
 
         const outcomeText = profit > 0 ? "✅ WON" : "❌ LOST";
         this.deps.log(`${outcomeText} [${trade.symbol}] #${trade.contractId} | PnL: ${profit >= 0 ? "+" : ""}${profit.toFixed(2)} ${this.deps.currency}`);
-        this.notifyTelemetry("scanner_trade_settled", { symbol: trade.symbol, contractId: trade.contractId, profit, result: trade.result });
+        this.notifyTelemetry("scanner_trade_settled", { symbol: trade.symbol, strategyId: trade.strategyId ?? null, contractId: trade.contractId, profit, result: trade.result });
 
         this.cooldownUntil = this.now() + this.deps.settings.cooldownSeconds * 1000;
         const riskCheck = this.risk.check();
