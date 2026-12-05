@@ -13,10 +13,19 @@ import {
 
 type WorkspaceTab = "terminal" | "account";
 
-const STATUS: Record<
-  ConnectionStatus,
-  { label: string; className: string; dotClass: string }
-> = {
+type StatusMeta = {
+  label: string;
+  className: string;
+  dotClass: string;
+};
+
+const FALLBACK_STATUS: StatusMeta = {
+  label: "Disconnected",
+  className: "text-slate-400",
+  dotClass: "bg-slate-500",
+};
+
+const STATUS: Record<ConnectionStatus, StatusMeta> = {
   disconnected: {
     label: "Disconnected",
     className: "text-slate-400",
@@ -43,6 +52,13 @@ const STATUS: Record<
     dotClass: "bg-red-400",
   },
 };
+
+function getStatusDisplay(status: unknown): StatusMeta {
+  if (typeof status === "string" && Object.hasOwn(STATUS, status)) {
+    return STATUS[status as ConnectionStatus];
+  }
+  return FALLBACK_STATUS;
+}
 
 const inputClass =
   "w-full p-3 rounded-lg border border-slate-700 bg-slate-950 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500";
@@ -193,6 +209,8 @@ export default function DerivBotPage() {
   const [followLogs, setFollowLogs] = useState(false);
 
   const logContainerRef = useRef<HTMLDivElement>(null);
+  const logs = Array.isArray(ws.logs) ? ws.logs : [];
+  const priceHistory = Array.isArray(ws.priceHistory) ? ws.priceHistory : [];
 
   // Only scroll inside the log box when the user explicitly opts into followLogs.
   useEffect(() => {
@@ -204,8 +222,9 @@ export default function DerivBotPage() {
     if (distanceFromBottom <= 80) {
       el.scrollTop = el.scrollHeight;
     }
-  }, [ws.logs, followLogs]);
+  }, [logs, followLogs]);
 
+  const statusMeta = getStatusDisplay(ws.status);
   const busy = ws.status === "connecting" || ws.status === "reconnecting";
   const connected = ws.status === "connected";
 
@@ -225,7 +244,7 @@ export default function DerivBotPage() {
     : "—";
 
   const tickText = ws.tick
-    ? ws.tick.pipSize !== null
+    ? ws.tick.pipSize !== null && Number.isFinite(ws.tick.pipSize)
       ? ws.tick.quote.toFixed(ws.tick.pipSize)
       : String(ws.tick.quote)
     : "—";
@@ -311,12 +330,12 @@ export default function DerivBotPage() {
                     Gateway
                   </dt>
                   <dd
-                    className={`mt-1 font-mono font-semibold flex items-center gap-2 ${(STATUS[ws.status] ?? STATUS.disconnected).className}`}
+                    className={`mt-1 font-mono font-semibold flex items-center gap-2 ${statusMeta.className}`}
                   >
                     <span
-                      className={`h-2 w-2 rounded-full ${(STATUS[ws.status] ?? STATUS.disconnected).dotClass}`}
+                      className={`h-2 w-2 rounded-full ${statusMeta.dotClass}`}
                     />
-                    {(STATUS[ws.status] ?? STATUS.disconnected).label}
+                    {statusMeta.label}
                   </dd>
                 </div>
 
@@ -386,7 +405,10 @@ export default function DerivBotPage() {
         </header>
 
         {acct.loading ? (
-          <div className="rounded-2xl bg-slate-900 border border-slate-800 p-8 text-center text-slate-400" role="status">
+          <div
+            className="rounded-2xl bg-slate-900 border border-slate-800 p-8 text-center text-slate-400"
+            role="status"
+          >
             Loading account configuration...
           </div>
         ) : !account ? (
@@ -474,8 +496,8 @@ export default function DerivBotPage() {
           <div className="grid lg:grid-cols-12 gap-5 items-start">
             {/* Left Column: Price Action, Agent Telemetry & Logs */}
             <div className="lg:col-span-7 space-y-5">
-              <LiveMarketChart symbol={activeSymbol} prices={ws.priceHistory} />
-              <AgentInsightPanel symbol={activeSymbol} prices={ws.priceHistory} />
+              <LiveMarketChart symbol={activeSymbol} prices={priceHistory} />
+              <AgentInsightPanel symbol={activeSymbol} prices={priceHistory} />
 
               <section
                 className="rounded-2xl bg-slate-900 border border-slate-800 p-4 shadow-xl"
@@ -514,9 +536,9 @@ export default function DerivBotPage() {
                   tabIndex={0}
                   className="bg-black text-emerald-400 p-3.5 h-52 overflow-y-auto rounded-xl font-mono text-xs whitespace-pre-wrap shadow-inner border border-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
                 >
-                  {ws.logs.length === 0
+                  {logs.length === 0
                     ? "System initialized. Connect the Deriv gateway to begin receiving market data."
-                    : ws.logs.join("\n")}
+                    : logs.join("\n")}
                 </div>
               </section>
             </div>
@@ -525,7 +547,9 @@ export default function DerivBotPage() {
             <div className="lg:col-span-5 space-y-5 lg:sticky lg:top-5">
               {isRealAccount && !liveAcknowledged && (
                 <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200 flex items-center justify-between gap-3">
-                  <span>Real-account risk acknowledgement is required before bot execution.</span>
+                  <span>
+                    Real-account risk acknowledgement is required before bot execution.
+                  </span>
                   <button
                     type="button"
                     onClick={() => setActiveTab("account")}
