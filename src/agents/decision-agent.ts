@@ -7,6 +7,7 @@ import type {
   RiskPolicy,
   RiskState,
   StrategySignal,
+  TradeProposal,
 } from "./types";
 
 export interface DecisionConfig {
@@ -18,13 +19,28 @@ export interface DecisionConfig {
   pullbackDuration?: { duration: number; durationUnit: "t" | "s" | "m" };
 }
 
+function normalizeConfidence100(raw: number): number {
+  if (!Number.isFinite(raw)) return 0;
+  const scaled = raw <= 1 ? raw * 100 : raw;
+  return Math.max(0, Math.min(100, scaled));
+}
+
 function selectConsensusSignal(
   signals: StrategySignal[],
   minConfidence: number
 ): { selected: StrategySignal | null; reason?: string } {
-  const qualified = signals.filter((s) => s.confidence >= minConfidence);
+  const safeSignals = Array.isArray(signals) ? signals : [];
+  const normalized = safeSignals.map((s) => ({
+    ...s,
+    confidence: normalizeConfidence100(s.confidence),
+  }));
+
+  const qualified = normalized.filter((s) => s.confidence >= minConfidence);
   if (qualified.length === 0) {
-    return { selected: null, reason: "No strategy met the minimum confidence threshold." };
+    return {
+      selected: null,
+      reason: "No strategy met the minimum confidence threshold.",
+    };
   }
 
   const sides = new Set(qualified.map((s) => s.side));
@@ -35,7 +51,7 @@ function selectConsensusSignal(
     };
   }
 
-  // Pick highest-confidence signal; boost on 0-100 scale if multiple strategies agree.
+  // Pick highest-confidence signal; apply a modest 0-100 agreement bonus.
   const ranked = [...qualified].sort((a, b) => b.confidence - a.confidence);
   const best = ranked[0];
   const agreementBonus = ranked.length > 1 ? Math.min(4 * (ranked.length - 1), 8) : 0;
@@ -52,6 +68,24 @@ function selectConsensusSignal(
   };
 }
 
+function computeEffectiveStake(
+  configStake: number,
+  policyMaxStake: number,
+  consecutiveLosses: number
+): number {
+  const safeConfigStake = Number.isFinite(configStake) && configStake > 0 ? configStake : 0;
+  const safeMaxStake = Number.isFinite(policyMaxStake) && policyMaxStake > 0 ? policyMaxStake : safeConfigStake;
+  const cappedStake = Math.min(safeConfigStake, safeMaxStake);
+
+  if (consecutiveLosses <= 0 || cappedStake <= 0) {
+    return Number(cappedStake.toFixed(2));
+  }
+
+  // Anti-Martingale: halve stake once after a loss, capped at 50% of maxStake.
+  const reduced = Math.min(cappedStake * 0.5, safeMaxStake * 0.5);
+  return Number(reduced.toFixed(2));
+}
+
 /** One complete agent cycle: validate -> analyse -> strategize -> consensus -> risk gate -> decision. */
 export function runDecisionCycle(
   input: MarketObservation,
@@ -63,7 +97,11 @@ export function runDecisionCycle(
 ): AgentDecision {
   const analysis = analyseMarket(input);
   const maxAge = config.maxDataAgeMs ?? 2000;
-  const dataAgeMs = now - input.timestamp;
+  const obsTimestamp =
+    typeof input?.timestamp === "number" && Number.isFinite(input.timestamp)
+      ? input.timestamp
+      : now;
+  const dataAgeMs = now - obsTimestamp;
 
   // 1. Hard pre-strategy data integrity & freshness gate
   if (dataAgeMs > maxAge || dataAgeMs < -5000) {
@@ -89,12 +127,15 @@ export function runDecisionCycle(
       risk: null,
       analysis,
       signals: [],
-      summary: `Market not tradable: ${analysis.warnings.join(" ") || `Regime is ${analysis.regime}.`}`,
+      summary: `Market not tradable: ${analysis.warnings.join(" ") || `Regime is ${analysis.regime}.`
+        }`,
     };
   }
 
   // 2. Evaluate strategies and enforce consensus (no conflicting CALL/PUT bets)
-  const effectiveMinConfidence = Math.max(policy.minConfidence, config.minConfidence);
+  const effectiveMinConfidence = normalizeConfidence100(
+    Math.max(policy.minConfidence, config.minConfidence)
+  );
   const signals = evaluateStrategies(analysis);
   const { selected, reason } = selectConsensusSignal(signals, effectiveMinConfidence);
 
@@ -109,14 +150,13 @@ export function runDecisionCycle(
     };
   }
 
-  // 3. Anti-Martingale stake sizing: halve stake during a losing streak
-  const baseStake = Math.min(config.stake, policy.maxStake);
-  const effectiveStake =
-    state.consecutiveLosses > 0
-      ? Math.max(0.35, Number((Math.min(baseStake, policy.maxStake * 0.5) * 0.5).toFixed(2)))
-      : baseStake;
+  // 3. Anti-Martingale stake sizing & contract duration selection
+  const effectiveStake = computeEffectiveStake(
+    config.stake,
+    policy.maxStake,
+    state.consecutiveLosses
+  );
 
-  // Use optional pullback-specific expiry if configured, otherwise default config expiry
   const usePullbackTiming =
     selected.strategyId === "ema_pullback" && config.pullbackDuration !== undefined;
   const duration = usePullbackTiming ? config.pullbackDuration!.duration : config.duration;
@@ -125,7 +165,7 @@ export function runDecisionCycle(
     : config.durationUnit;
 
   // 4. Build proposal and run deterministic risk gate
-  const proposal = {
+  const proposal: TradeProposal = {
     symbol: input.symbol,
     side: selected.side,
     stake: effectiveStake,
@@ -137,7 +177,7 @@ export function runDecisionCycle(
       selected.reason,
       `Market regime: ${analysis.regime}`,
       `Trend strength: ${analysis.trendStrength.toFixed(2)}`,
-      `RSI: ${analysis.rsi?.toFixed(1) ?? "N/A"}`,
+      `RSI: ${analysis.rsi !== null ? analysis.rsi.toFixed(1) : "N/A"}`,
       `Stake: ${effectiveStake} (losses: ${state.consecutiveLosses})`,
     ],
     createdAt: now,
