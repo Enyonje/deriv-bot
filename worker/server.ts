@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises';
-import { Pool } from 'pg';
+import { Pool, type PoolClient } from 'pg';
 import { decryptWorkerValue } from '../src/lib/workerCrypto';
 import { ScanEngine } from '../src/strategy/scanEngine';
 import { TradingEngine, type BotEngine, type BotSnapshot } from '../src/strategy/engine';
@@ -22,12 +22,30 @@ let account: Account | null = null;
 let reconnectAttempt = 0;
 let lastShadow: ShadowState | null = null;
 let lastCommand = '';
+let workerLock: PoolClient | null = null;
+const WORKER_LOCK_ID = 726381042;
 
 async function initDb() {
-  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required.');
+  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required. Add your Neon connection string to .env.local.');
+  if (!process.env.WORKER_ENCRYPTION_KEY) throw new Error('WORKER_ENCRYPTION_KEY is required.');
   await pool.query(await readFile(new URL('./schema.sql', import.meta.url), 'utf8'));
   await pool.query('INSERT INTO bot_runtime(id) VALUES(1) ON CONFLICT(id) DO NOTHING');
 }
+
+async function acquireWorkerLock() {
+  const client = await pool.connect();
+  try {
+    const result = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [WORKER_LOCK_ID]);
+    if (!result.rows[0]?.locked) {
+      throw new Error('Another Deriv Bot worker is already connected to this Neon database. Stop the other worker first.');
+    }
+    workerLock = client;
+  } catch (error) {
+    client.release();
+    throw error;
+  }
+}
+
 async function persist() {
   await pool.query('UPDATE bot_runtime SET status=$1,snapshot=$2::jsonb,shadow_state=$3::jsonb,logs=$4::jsonb,updated_at=NOW() WHERE id=1', [
     String((snapshot as any).phase || 'stopped'), JSON.stringify(snapshot), JSON.stringify(lastShadow || {}), JSON.stringify(logs.slice(-200)),
@@ -119,6 +137,7 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
 }
 
 async function pollCommand() {
+  await pool.query('UPDATE bot_runtime SET worker_heartbeat_at=NOW() WHERE id=1');
   const result = await pool.query('SELECT desired_running,account_ciphertext,config,shadow_state,updated_at FROM bot_runtime WHERE id=1');
   const row = result.rows[0]; if (!row) return;
   const commandKey = `${row.desired_running}:${row.updated_at?.toISOString?.() || row.updated_at}`;
@@ -141,11 +160,25 @@ async function pollCommand() {
 }
 
 await initDb();
+await acquireWorkerLock();
+await pool.query('UPDATE bot_runtime SET worker_heartbeat_at=NOW() WHERE id=1');
 // Fail closed after a worker restart. Evidence and trade history persist, but in-memory risk counters do not.
 await pool.query(`UPDATE bot_runtime SET desired_running=false,status='interrupted',snapshot=jsonb_set(jsonb_set(COALESCE(snapshot,'{}'::jsonb),'{phase}','"halted"'::jsonb,true),'{haltReason}','"Worker restarted; review Deriv open contracts before manually restarting."'::jsonb,true),updated_at=NOW() WHERE id=1 AND desired_running=true`);
 console.log('[worker] background trading worker online; polling durable commands.');
 setInterval(() => { void pollCommand().catch((e) => console.error('[worker] command poll failed:', e instanceof Error ? e.message : 'unknown')); }, 2000);
 await pollCommand();
-async function shutdown() { try { await stopRuntime(); } finally { await pool.end(); process.exit(0); } }
+async function shutdown() {
+  try {
+    await stopRuntime();
+  } finally {
+    if (workerLock) {
+      try { await workerLock.query('SELECT pg_advisory_unlock($1)', [WORKER_LOCK_ID]); } catch { /* connection is closing */ }
+      workerLock.release();
+      workerLock = null;
+    }
+    await pool.end();
+    process.exit(0);
+  }
+}
 process.on('SIGTERM', () => { void shutdown(); });
 process.on('SIGINT', () => { void shutdown(); });

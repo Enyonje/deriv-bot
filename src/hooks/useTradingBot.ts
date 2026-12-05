@@ -33,7 +33,7 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
     // Feed every socket message to the engine.
     useEffect(() => addMessageListener((msg) => engineRef.current?.handleMessage(msg)), [addMessageListener]);
 
-    // In remote mode the Render worker owns the Deriv socket and engine. The browser only observes state.
+    // In remote mode the local machine worker owns the Deriv socket and engine. The browser only observes state.
     useEffect(() => {
         if (!remoteMode) return;
         let active = true;
@@ -41,9 +41,10 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
             try {
                 const response = await fetch("/api/worker", { cache: "no-store" });
                 const data = await response.json();
-                if (!response.ok) throw new Error(data.error || "Could not read worker status.");
+                if (!response.ok) throw new Error(data.error || "Could not read local worker status.");
                 if (active && data.snapshot && typeof data.snapshot === "object") setSnapshot(data.snapshot as BotSnapshot);
-                if (active && data.status === "error") setRemoteError(data.logs?.slice(-1)[0] || "The Render worker could not start the session.");
+                if (active && data.workerOnline === false) setRemoteError("Your local trading worker is offline. Keep your computer running and start it with npm run worker:start.");
+                else if (active && data.status === "error") setRemoteError(data.logs?.slice(-1)[0] || "The local worker could not start the session.");
                 else if (active && data.status === "interrupted") setRemoteError("The worker restarted and halted safely. Review open contracts in Deriv before starting again.");
                 else if (active) setRemoteError(null);
             } catch (error) {
@@ -83,11 +84,11 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
                         body: JSON.stringify({ settings, scan: auto?.scan, symbols: auto?.symbols, currency }),
                     });
                     const data = await response.json();
-                    if (!response.ok) return [data.error || "Could not start the remote worker."];
-                    setSnapshot((current) => ({ ...current, phase: "warming_up", haltReason: null, decision: "Remote Render worker is starting." }));
+                    if (!response.ok) return [data.error || "Could not start the local worker."];
+                    setSnapshot((current) => ({ ...current, phase: "warming_up", haltReason: null, decision: "Local background worker is starting." }));
                     return [];
                 } catch (error) {
-                    return [error instanceof Error ? error.message : "Remote worker unavailable."];
+                    return [error instanceof Error ? error.message : "Local worker unavailable."];
                 }
             }
             if (engineRef.current?.isActive) return ["The bot is already running."];
@@ -120,7 +121,7 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
         if (remoteMode) {
             void fetch("/api/worker", { method: "DELETE" }).then(async (response) => {
                 const data = await response.json().catch(() => ({}));
-                if (!response.ok) setRemoteError(data.error || "Could not stop the remote worker.");
+                if (!response.ok) setRemoteError(data.error || "Could not stop the local worker.");
             }).catch((error) => setRemoteError(error instanceof Error ? error.message : "Worker unavailable."));
             return;
         }

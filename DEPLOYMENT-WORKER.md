@@ -1,42 +1,66 @@
-# Persistent Deriv worker deployment
+# Local Deriv worker + Neon PostgreSQL
 
-This adds a Render Background Worker and Render PostgreSQL. The Next.js app remains on its current host. The worker owns the Deriv WebSocket and trading engine, so the browser is only a control/monitoring client.
+The Next.js dashboard stays deployed on Vercel. The persistent trading process runs on your own computer (WSL), and both Vercel and the worker connect to the same Neon PostgreSQL database. Use the Neon pooled URL for Vercel and the direct URL for the local worker. No Render service or Render database is required.
 
-## 1. Create Render resources
+## 1. Configure Neon
 
-1. Push these changes to the Git repository connected to Render.
-2. In Render, create a Blueprint from the repository and apply `render.yaml`.
-3. The Blueprint creates `deriv-bot-db` and `deriv-bot-worker`. Wait until both are available.
-4. In the worker environment, set `WORKER_ENCRYPTION_KEY` to a 64-character hexadecimal key. Generate one with `openssl rand -hex 32`. Do not rotate it while encrypted account credentials remain in the database.
-5. Keep `DERIV_ALLOW_REAL=false`. The worker intentionally defaults to demo-only trading.
+1. Open the Neon project and choose **Connect**. Use the **pooled** connection string for Vercel.
+2. For the local WSL worker, use the **direct** connection string (the hostname does not contain `-pooler`). The worker holds a PostgreSQL session advisory lock to prevent duplicate workers; this requires a direct/session connection rather than transaction pooling.
+3. Both connection strings must point to the same Neon database. Keep them private. Do not commit them or paste them into chat.
+4. The application creates `bot_runtime`, `bot_trades`, and the worker heartbeat column automatically when the worker API or worker starts.
 
-## 2. Configure the Next.js deployment
+## 2. Configure Vercel
 
-Set these environment variables on the existing Vercel project:
+In Vercel → Project → Settings → Environment Variables, set these for Production (and Preview if you use it):
 
-- `DATABASE_URL`: the Render PostgreSQL **External Database URL** (not the Render internal URL).
-- `WORKER_ENCRYPTION_KEY`: exactly the same 64-character hexadecimal value configured on the Render worker.
-- `NEXT_PUBLIC_REMOTE_TRADING=true`
-- `DERIV_ALLOW_REAL=false`
-- Keep the existing `SESSION_SECRET` and Deriv onboarding variables unchanged.
+- `DATABASE_URL` = your Neon **pooled** connection string.
+- `WORKER_ENCRYPTION_KEY` = a 64-character hexadecimal key.
+- `NEXT_PUBLIC_REMOTE_TRADING` = `true`.
+- `DERIV_ALLOW_REAL` = `false`.
 
-Redeploy the Next.js app after setting the variables. The web app and worker must connect to the same Render database. The worker uses Render's internal database URL from the Blueprint; Vercel uses the external URL.
+Generate the key locally with `openssl rand -hex 32`. Use the same key in Vercel and your local `.env.local`. Do not rotate it while encrypted account credentials remain in Neon. Redeploy Vercel after changing environment variables.
 
-## 3. Runtime behavior
+## 3. Configure your local WSL worker
 
-- Starting the bot queues a durable command in PostgreSQL. The worker polls the command and opens its own Deriv session.
-- The Deriv PAT is encrypted with AES-256-GCM before it is stored. The browser never receives the PAT after onboarding.
-- Bot snapshots, logs, strategy evidence, and settled trade records are persisted to PostgreSQL.
-- The browser polls the worker state; closing the browser does not stop an active worker session.
-- Stop requests are handled by the worker. It stops new entries and keeps the Deriv connection open while an existing contract settles (up to three minutes).
-- On worker process restart, the bot fails closed rather than resuming with reset in-memory risk counters. Check Deriv's open-contract ledger before manually restarting.
+In the project root, create or edit `.env.local` (this file is gitignored):
 
-## 4. Install and run locally
+```env
+DATABASE_URL=YOUR_NEON_DIRECT_CONNECTION_STRING
+WORKER_ENCRYPTION_KEY=YOUR_SAME_64_CHARACTER_HEX_KEY
+DERIV_API_BASE=https://api.derivws.com
+DERIV_ALLOW_REAL=false
+NEXT_PUBLIC_REMOTE_TRADING=true
+```
 
-Run `npm install` (not `npm ci` until npm has regenerated `package-lock.json` for the added `pg` and `tsx` dependencies), then set `DATABASE_URL`, `WORKER_ENCRYPTION_KEY`, and `DERIV_ALLOW_REAL=false`.
+Do not add quotes unless your value requires them. Never commit `.env.local`.
 
-Run the web app with `npm run dev` and the worker separately with `npm run worker:dev`.
+Install dependencies if needed:
 
-## Safety limits
+```bash
+npm install
+```
 
-This is persistent execution infrastructure, not evidence of profitability. The strategy confidence score is not a win probability and no 70% win rate is guaranteed. Keep real-account execution disabled until demo results, settlement reconciliation, restart behavior, and risk limits have been independently validated. The current worker keeps risk counters in process memory; it deliberately does not auto-resume after a crash.
+Start the persistent worker in its own WSL terminal:
+
+```bash
+npm run worker:start
+```
+
+Keep that terminal open. It creates/updates the Neon schema, claims a database advisory lock to prevent a second worker, and sends a heartbeat every two seconds. Leave this process running while you use the deployed Vercel dashboard.
+
+For local development with automatic restart after source edits, use `npm run worker:dev` instead. Do not run both commands simultaneously.
+
+## 4. How it works
+
+- Vercel writes encrypted Deriv account credentials and trading settings to Neon.
+- The WSL worker polls Neon, decrypts the credentials locally, and connects directly to Deriv.
+- The worker saves runtime state, logs, and settled trades to Neon.
+- The Vercel dashboard reads the state from Neon and can send stop commands.
+- The dashboard checks the worker heartbeat. If your computer or worker is offline, starting a session is rejected instead of leaving a command queued indefinitely.
+
+## 5. Operating limits
+
+- Your computer must remain powered on, connected to the internet, and running WSL with the worker terminal open. Sleep, shutdown, network loss, or closing the WSL process stops the worker. Vercel does not keep it alive.
+- Closing the browser does not stop an active worker session.
+- If the worker process restarts, it fails closed. Review open Deriv contracts before manually starting again.
+- Keep `DERIV_ALLOW_REAL=false` during testing. This setup is infrastructure, not evidence of profitability or a guaranteed win rate.

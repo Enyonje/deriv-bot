@@ -79,7 +79,17 @@ const ADAPTIVE_FIELDS: Field<ScanNumberKey>[] = [
     { key: "breakevenPct", label: "Assumed break-even (%)", step: "0.1" },
 ];
 
-const PHASE: Record<Phase, { label: string; className: string }> = {
+type PhaseDisplay = {
+    label: string;
+    className: string;
+};
+
+const FALLBACK_PHASE: PhaseDisplay = {
+    label: "Stopped",
+    className: "bg-slate-200 text-slate-700",
+};
+
+const PHASE: Record<Phase, PhaseDisplay> = {
     stopped: { label: "Stopped", className: "bg-slate-200 text-slate-700" },
     warming_up: { label: "Warming up", className: "bg-amber-100 text-amber-800" },
     idle: { label: "Watching for signals", className: "bg-emerald-100 text-emerald-800" },
@@ -91,6 +101,13 @@ const PHASE: Record<Phase, { label: string; className: string }> = {
     cooldown: { label: "Cooling down", className: "bg-amber-100 text-amber-800" },
     halted: { label: "Halted", className: "bg-red-100 text-red-800" },
 };
+
+function getPhaseDisplay(phase: unknown): PhaseDisplay {
+    if (typeof phase === "string" && Object.hasOwn(PHASE, phase)) {
+        return PHASE[phase as Phase];
+    }
+    return FALLBACK_PHASE;
+}
 
 const inputClass =
     "w-full p-2 rounded-lg border border-slate-300 text-slate-900 text-sm disabled:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500";
@@ -163,17 +180,27 @@ export default function BotPanel({
         universeGroups[0]?.market ??
         "";
 
-    const {
-        phase,
-        stats,
-        indicators,
-        trades,
-        haltReason,
-        markets: rows,
-        decision,
-        strategies,
-        evidenceNote,
-    } = snapshot;
+    const phase = snapshot?.phase ?? "stopped";
+    const phaseMeta = getPhaseDisplay(phase);
+    const stats = snapshot?.stats ?? {
+        pnl: 0,
+        trades: 0,
+        wins: 0,
+        losses: 0,
+        winRate: null,
+        consecutiveLosses: 0,
+    };
+    const indicators = snapshot?.indicators ?? {
+        fast: null,
+        slow: null,
+        rsi: null,
+    };
+    const trades = snapshot?.trades;
+    const haltReason = snapshot?.haltReason ?? null;
+    const rows = snapshot?.markets;
+    const decision = snapshot?.decision ?? null;
+    const strategies = snapshot?.strategies;
+    const evidenceNote = snapshot?.evidenceNote ?? null;
 
     const running = phase !== "stopped" && phase !== "halted";
     const stopping = running && phase === "open";
@@ -260,8 +287,8 @@ export default function BotPanel({
     const money = (n: number) =>
         `${n >= 0 ? "+" : ""}${n.toFixed(2)}${currency ? ` ${currency}` : ""}`;
 
-    const num = (n: number | null, d = 3) =>
-        n === null || !Number.isFinite(n) ? "—" : n.toFixed(d);
+    const num = (n: number | null | undefined, d = 3) =>
+        n === null || n === undefined || !Number.isFinite(n) ? "—" : n.toFixed(d);
 
     const pct = (n: number | null | undefined) =>
         n === null || n === undefined || !Number.isFinite(n) ? "—" : `${n.toFixed(1)}%`;
@@ -276,8 +303,8 @@ export default function BotPanel({
         <div className="w-full max-w-3xl bg-white p-6 rounded-2xl shadow-lg border border-slate-200 text-slate-900">
             <div className="flex items-center justify-between mb-2">
                 <h2 className="text-xl font-bold text-slate-800">Strategy</h2>
-                <span className={`rounded-full px-3 py-1 text-xs font-semibold ${PHASE[phase].className}`}>
-                    {PHASE[phase].label}
+                <span className={`rounded-full px-3 py-1 text-xs font-semibold ${phaseMeta.className}`}>
+                    {phaseMeta.label}
                 </span>
             </div>
 
