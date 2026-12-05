@@ -19,9 +19,9 @@ function rsi(values: number[], period = 14): number | null {
   if (loss === 0) return gain === 0 ? 50 : 100;
   return 100 - 100 / (1 + gain / loss);
 }
-export default function LiveMarketChart({ symbol, prices }: { symbol: string; prices: number[] }) {
+export default function LiveMarketChart({ symbol, prices }: { symbol: string; prices?: number[] | null }) {
   const data = useMemo(() => {
-    const valid = prices.filter((p) => Number.isFinite(p) && p > 0).slice(-180);
+    const valid = (Array.isArray(prices) ? prices : []).filter((p) => Number.isFinite(p) && p > 0).slice(-180);
     const candles: Candle[] = [];
     for (let i = 0; i < valid.length; i += 5) {
       const chunk = valid.slice(i, i + 5);

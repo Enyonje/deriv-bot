@@ -144,7 +144,7 @@ export default function BotPanel({
     const [universe, setUniverse] = useState<string | null>(null);
     const [errors, setErrors] = useState<string[]>([]);
 
-    const universeGroups = markets.groups.filter((g) => g.market !== "current");
+    const universeGroups = (Array.isArray(markets.groups) ? markets.groups : []).filter((g) => g.market !== "current");
 
     const universeKey =
         universe ??

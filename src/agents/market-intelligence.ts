@@ -58,10 +58,11 @@ export interface EnhancedMarketAnalysis extends MarketAnalysis {
 export function analyseMarket(input: MarketObservation): EnhancedMarketAnalysis {
   const warnings: string[] = [];
   const rejectReasons: string[] = [];
-  const prices = input.prices.filter((p) => Number.isFinite(p) && p > 0);
+  const sourcePrices = Array.isArray(input?.prices) ? input.prices : [];
+  const prices = sourcePrices.filter((p) => Number.isFinite(p) && p > 0);
   const lastPrice = prices.at(-1) ?? 0;
 
-  if (prices.length !== input.prices.length || lastPrice <= 0) {
+  if (prices.length !== sourcePrices.length || lastPrice <= 0) {
     warnings.push("Invalid or non-positive prices filtered from market series.");
   }
   if (prices.length < 60) {

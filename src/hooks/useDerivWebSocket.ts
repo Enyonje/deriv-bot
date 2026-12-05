@@ -272,7 +272,9 @@ export function useDerivWebSocket(options: UseDerivWebSocketOptions = {}) {
                 if (!isCurrent()) return;
                 clearTimers();
                 wsRef.current = null;
-                scheduleRetry(`Connection closed (code ${event.code})`);
+                // Never log the session URL: it contains a single-use authentication OTP.
+                const reason = event.reason ? `, reason: ${event.reason.slice(0, 120)}` : "";
+                scheduleRetry(`Deriv WebSocket closed (code ${event.code}${reason})`);
             };
         },
         [clearTimers, teardownSocket, scheduleRetry, log, pingIntervalMs],

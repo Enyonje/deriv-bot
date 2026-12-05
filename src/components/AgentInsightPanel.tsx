@@ -3,8 +3,9 @@ import { useMemo } from "react";
 import { analyseMarket } from "@/agents/market-intelligence";
 import { evaluateStrategies } from "@/agents/strategy-agent";
 
-export default function AgentInsightPanel({ symbol, prices }: { symbol: string; prices: number[] }) {
-  const analysis = useMemo(() => analyseMarket({ symbol, prices, timestamp: Date.now() }), [symbol, prices]);
+export default function AgentInsightPanel({ symbol, prices }: { symbol: string; prices?: number[] | null }) {
+  const safePrices = Array.isArray(prices) ? prices : [];
+  const analysis = useMemo(() => analyseMarket({ symbol, prices: safePrices, timestamp: Date.now() }), [symbol, safePrices]);
   const signals = useMemo(() => evaluateStrategies(analysis), [analysis]);
   const regime = analysis.regime.replace("_", " ");
   return <section aria-labelledby="agent-insights" className="w-full max-w-3xl rounded-2xl border border-cyan-900/60 bg-slate-900 p-5 shadow-lg">
