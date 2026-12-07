@@ -771,7 +771,6 @@ export class ScanEngine implements BotEngine {
         this.deps.log(`${outcomeText} [${trade.symbol}] #${trade.contractId} | PnL: ${profit >= 0 ? "+" : ""}${profit.toFixed(2)} ${this.deps.currency}`);
         this.notifyTelemetry("scanner_trade_settled", { symbol: trade.symbol, strategyId: trade.strategyId ?? null, contractId: trade.contractId, profit, result: trade.result });
 
-        this.cooldownUntil = this.now() + this.deps.settings.cooldownSeconds * 1000;
         const riskCheck = this.risk.check();
         if (!riskCheck.ok) {
             this.halt(`Circuit Breaker: ${riskCheck.reason}`);
@@ -779,6 +778,16 @@ export class ScanEngine implements BotEngine {
         }
 
         const stats = this.risk.stats();
+        // Increase the recovery pause after losses; never increase stake to recover.
+        // A win resets the pause to the configured baseline.
+        const cooldownMultiplier = profit < 0
+            ? Math.min(4, 1 + stats.consecutiveLosses)
+            : 1;
+        this.cooldownUntil = this.now() +
+            this.deps.settings.cooldownSeconds * 1000 * cooldownMultiplier;
+        if (profit < 0) {
+            this.deps.log(`Risk pause: ${cooldownMultiplier}x cooldown after ${stats.consecutiveLosses} consecutive loss(es).`);
+        }
         const guard = winRateGuard(stats.wins, stats.trades, this.deps.scan.targetWinRatePct, this.deps.scan.minSampleTrades);
         if (guard.halt) {
             this.halt(guard.reason as string);

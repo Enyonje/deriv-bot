@@ -8,7 +8,18 @@ import type { ShadowState } from '../src/strategy/shadow';
 
 interface Account { appId: string; pat: string; accountId: string; symbol: string; accountType: 'demo' | 'real'; }
 interface RuntimeConfig { settings: BotSettings; scan?: ScanSettings | null; symbols?: string[]; currency: string; }
-const pool = new Pool({ connectionString: process.env.DATABASE_URL, ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false }, max: 5 });
+// The persistent worker needs a direct Neon connection for its session-level
+// advisory lock. Keep DATABASE_URL pooled for the web app; set WORKER_DATABASE_URL
+// to Neon’s direct (non-pooler) connection string for this process.
+const workerDatabaseUrl = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
+const pool = new Pool({
+  connectionString: workerDatabaseUrl,
+  ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
+  max: 2,
+  idleTimeoutMillis: 20_000,
+  connectionTimeoutMillis: 15_000,
+  keepAlive: true,
+});
 const apiBase = (process.env.DERIV_API_BASE || 'https://api.derivws.com').replace(/\/+$/, '');
 let engine: BotEngine | null = null;
 let socket: WebSocket | null = null;
@@ -26,7 +37,7 @@ let workerLock: PoolClient | null = null;
 const WORKER_LOCK_ID = 726381042;
 
 async function initDb() {
-  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is required. Add your Neon connection string to .env.local.');
+  if (!workerDatabaseUrl) throw new Error('WORKER_DATABASE_URL (or DATABASE_URL fallback) is required. Add the Neon direct connection string to .env.local.');
   if (!process.env.WORKER_ENCRYPTION_KEY) throw new Error('WORKER_ENCRYPTION_KEY is required.');
   await pool.query(await readFile(new URL('./schema.sql', import.meta.url), 'utf8'));
   await pool.query('INSERT INTO bot_runtime(id) VALUES(1) ON CONFLICT(id) DO NOTHING');

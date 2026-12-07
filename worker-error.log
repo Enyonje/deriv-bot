@@ -1,0 +1,13 @@
+
+> deriv-bot@0.1.0 worker:start
+> node --env-file=.env.local --import tsx worker/server.ts
+
+[worker] background trading worker online; polling durable commands.
+[worker] snapshot persistence failed: Connection terminated unexpectedly
+[worker] snapshot persistence failed: Connection terminated unexpectedly
+[worker] persistence failed: Connection terminated unexpectedly
+[worker] snapshot persistence failed: 
+[worker] command poll failed: 
+[worker] command poll failed: 
+[worker] command poll failed: 
+[worker] command poll failed: 
