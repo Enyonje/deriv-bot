@@ -159,9 +159,16 @@ export default function BotPanel({
     const [scanValues, setScanValues] = useState<Record<keyof ScanSettings, string>>(() =>
         toStrings(DEFAULT_SCAN_SETTINGS)
     );
-    const auto = true;
+    const [auto, setAuto] = useState<boolean>(false);
     const [unit, setUnit] = useState<DurationUnit>(DEFAULT_SCAN_SETTINGS.durationUnit);
-    const adaptiveOn = true;
+    const [adaptiveOn, setAdaptiveOn] = useState<boolean>(DEFAULT_SCAN_SETTINGS.adaptive);
+    const [requireEvidence, setRequireEvidence] = useState<boolean>(
+        DEFAULT_SCAN_SETTINGS.requireEvidence
+    );
+    const [dynamicStaking, setDynamicStaking] = useState<boolean>(
+        DEFAULT_SETTINGS.useDynamicStaking
+    );
+    const [realConfirmed, setRealConfirmed] = useState<boolean>(false);
     const [notice, setNotice] = useState<string | null>(null);
     const [universe, setUniverse] = useState<string | null>(null);
     const [errors, setErrors] = useState<string[]>([]);
@@ -200,7 +207,8 @@ export default function BotPanel({
 
     const running = phase !== "stopped" && phase !== "halted";
     const stopping = running && phase === "open";
-    const canStart = ws.status === "connected" && !!currency && !running && !blocked && accountType !== "real";
+    const realAllowed = accountType !== "real" || realConfirmed;
+    const canStart = ws.status === "connected" && !!currency && !running && !blocked && realAllowed;
 
     useEffect(() => {
         onRunningChange?.(running);
@@ -228,7 +236,7 @@ export default function BotPanel({
         maxConsecutiveLosses: parseNum(values.maxConsecutiveLosses),
         maxTrades: parseNum(values.maxTrades),
         cooldownSeconds: parseNum(values.cooldownSeconds),
-        useDynamicStaking: false,
+        useDynamicStaking: dynamicStaking,
     });
 
     const parseScan = (): ScanSettings => {
@@ -244,15 +252,18 @@ export default function BotPanel({
             universeMarket: universeKey,
             durationUnit: unit,
             adaptive: adaptiveOn,
-            requireEvidence: true,
+            requireEvidence: adaptiveOn ? requireEvidence : false,
         };
     };
 
     async function handleStart() {
         setNotice(null);
         setErrors([]);
-        if (accountType === "real") {
-            setErrors(["Real-money trading is locked. Use a demo account until extended validation is complete."]);
+
+        if (accountType === "real" && !realConfirmed) {
+            setErrors([
+                "Confirm real-account risk acknowledgment before starting trades on a real account.",
+            ]);
             return;
         }
 
@@ -265,7 +276,17 @@ export default function BotPanel({
             const maxSymbols = Number.isFinite(scan.maxSymbols) ? Math.max(0, scan.maxSymbols) : 0;
             const symbols = (group?.items ?? []).slice(0, maxSymbols).map((s) => s.symbol);
 
+            if (symbols.length === 0) {
+                setErrors([
+                    "No markets available for multi-market selection. Wait for active symbols to load or uncheck multi-market auto-select.",
+                ]);
+                return;
+            }
+
             mode = { scan, symbols };
+        } else if (!symbol) {
+            setErrors(["Select a single market symbol or enable multi-market auto-select."]);
+            return;
         }
 
         const nextErrors = await start(parsed, mode);
@@ -274,7 +295,7 @@ export default function BotPanel({
 
     function handleResetEvidence() {
         if (!auto) {
-            setNotice("Enable auto-select before resetting scanning evidence.");
+            setNotice("Enable multi-market auto-select before resetting scanning evidence.");
             return;
         }
 
@@ -298,6 +319,7 @@ export default function BotPanel({
     const targetPct = auto ? Number(scanValues.targetWinRatePct) : null;
     const safeRows = Array.isArray(rows) ? rows : null;
     const safeStrategies = Array.isArray(strategies) ? strategies : [];
+    const neededTrades = Number(scanValues.minShadowTrades) || DEFAULT_SCAN_SETTINGS.minShadowTrades;
 
     return (
         <div className="w-full max-w-3xl bg-white p-6 rounded-2xl shadow-lg border border-slate-200 text-slate-900">
@@ -309,9 +331,8 @@ export default function BotPanel({
             </div>
 
             <p className="text-xs text-slate-500 mb-4">
-                Demonstrates automated execution and risk controls. No system can guarantee a 70% win rate.
-                Validate every strategy with out-of-sample paper trading; the target is a measured benchmark,
-                not a promise.
+                Automated execution and risk controls. Validate every strategy with out-of-sample testing;
+                target win rates are benchmarks, not guarantees.
             </p>
 
             {haltReason && (
@@ -323,6 +344,24 @@ export default function BotPanel({
                 </p>
             )}
 
+            {accountType === "real" && (
+                <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
+                    <label className="flex items-start gap-2">
+                        <input
+                            type="checkbox"
+                            checked={realConfirmed}
+                            disabled={running}
+                            onChange={(e) => setRealConfirmed(e.target.checked)}
+                            className="mt-1"
+                        />
+                        <span>
+                            <strong>Real account active:</strong> I understand real funds will be staked and have
+                            tested my settings and risk limits on demo first.
+                        </span>
+                    </label>
+                </div>
+            )}
+
             <div className="space-y-4">
                 <fieldset disabled={running} className="rounded-lg border border-slate-200 p-3">
                     <legend className="px-1 text-xs font-semibold text-slate-600">Market selection</legend>
@@ -330,16 +369,15 @@ export default function BotPanel({
                     <label className="flex items-start gap-2 text-sm text-slate-800">
                         <input
                             type="checkbox"
-                            checked={true}
-                            disabled={true}
+                            checked={auto}
+                            onChange={(e) => setAuto(e.target.checked)}
                             className="mt-1"
                         />
                         <span>
-                            Multi-market auto-select is mandatory for automated trading. The bot will only trade
-                            when the evidence and payout checks pass.
+                            Multi-market auto-select
                             <span className="block text-xs text-slate-500">
-                                It compares Deriv&apos;s price on each market. It cannot predict which way a market
-                                will move.
+                                When unchecked, the bot trades only the selected market ({symbol || "none"}) using
+                                tick contracts. When checked, it scans and compares markets in the chosen group.
                             </span>
                         </span>
                     </label>
@@ -421,16 +459,15 @@ export default function BotPanel({
                             <label className="flex items-start gap-2 text-sm text-slate-800">
                                 <input
                                     type="checkbox"
-                                    checked={true}
-                                    disabled={true}
+                                    checked={adaptiveOn}
+                                    onChange={(e) => setAdaptiveOn(e.target.checked)}
                                     className="mt-1"
                                 />
                                 <span>
-                                    Adaptive: run several strategies on every market as paper trades, and only trade one
-                                    that has proven itself.
+                                    Adaptive strategy selection
                                     <span className="block text-xs text-slate-500">
-                                        EMA crossover, RSI reversion, Bollinger reversion and range breakout are all tested
-                                        at once. Paper trades cost nothing and are saved in this browser.
+                                        Evaluates candidate strategies in paper mode across watched markets before
+                                        routing live orders.
                                     </span>
                                 </span>
                             </label>
@@ -440,16 +477,16 @@ export default function BotPanel({
                                     <label className="mt-3 flex items-start gap-2 text-sm text-slate-800">
                                         <input
                                             type="checkbox"
-                                            checked={true}
-                                            disabled={true}
+                                            checked={requireEvidence}
+                                            onChange={(e) => setRequireEvidence(e.target.checked)}
                                             className="mt-1"
                                         />
                                         <span>
-                                            Require statistical evidence before trading (always on).
+                                            Require statistical evidence before live trading
                                             <span className="block text-xs text-slate-500">
-                                                Automatic trading is blocked until each market and direction has at least
-                                                100 paper outcomes, meets the configured win-rate target, and clears the
-                                                conservative break-even test.
+                                                Waits for at least {neededTrades} paper outcomes per candidate and
+                                                checks target and break-even thresholds before trading. Uncheck to
+                                                allow earlier live execution during testing.
                                             </span>
                                         </span>
                                     </label>
@@ -503,10 +540,14 @@ export default function BotPanel({
                         <legend className="px-1 text-xs font-semibold text-slate-600">{g.title}</legend>
 
                         {g.title === "Trade & Execution" && (
-                            <p className="mb-3 rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
-                                Fixed stake sizing is active. Dynamic Kelly sizing remains disabled until a
-                                payout-adjusted model is independently validated.
-                            </p>
+                            <label className="mb-3 flex items-center gap-2 rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700">
+                                <input
+                                    type="checkbox"
+                                    checked={dynamicStaking}
+                                    onChange={(e) => setDynamicStaking(e.target.checked)}
+                                />
+                                <span>Use dynamic stake sizing (bounded by min/max stake and risk limits)</span>
+                            </label>
                         )}
 
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
@@ -573,7 +614,9 @@ export default function BotPanel({
                         ? "Connect to Deriv first"
                         : blocked
                             ? "Trading not authorized"
-                            : "Start bot"}
+                            : !realAllowed
+                                ? "Confirm real account risk"
+                                : "Start bot"}
                 </button>
 
                 <button
@@ -588,10 +631,9 @@ export default function BotPanel({
 
             <p className="mt-2 text-xs text-slate-500">
                 {process.env.NEXT_PUBLIC_REMOTE_TRADING === "true"
-                    ? "Remote mode: the Render worker manages the Deriv session, so this browser may close after the worker reports Running. Keep the worker and database deployed. A process restart fails closed and requires a manual restart."
+                    ? "Remote mode: the worker manages the Deriv session, so this browser may close after the worker reports Running. A process restart fails closed and requires a manual restart."
                     : "Local mode: the bot runs in this browser tab. Keep it open while trading."}{" "}
-                A trade already placed settles on Deriv. Single-market mode uses tick contracts, which some
-                markets do not offer; repeated rejections halt the bot.
+                An already-placed contract settles on Deriv.
             </p>
 
             <dl className="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
@@ -717,7 +759,14 @@ export default function BotPanel({
                                         className="border-t border-slate-100 text-slate-800"
                                     >
                                         <td className="py-1 pr-3">{markets.nameOf(r.symbol)}</td>
-                                        <td className="py-1 pr-3">{r.label} · {r.side === "CALL" ? "Higher" : r.side === "PUT" ? "Lower" : "Both"}</td>
+                                        <td className="py-1 pr-3">
+                                            {r.label} ·{" "}
+                                            {r.side === "CALL"
+                                                ? "Higher"
+                                                : r.side === "PUT"
+                                                    ? "Lower"
+                                                    : "Both"}
+                                        </td>
                                         <td className="py-1 pr-3 tabular-nums">{r.n}</td>
                                         <td className="py-1 pr-3 tabular-nums">{r.liveTrades ?? 0}</td>
                                         <td className="py-1 pr-3 tabular-nums">{r.liveWins ?? 0}</td>
@@ -732,7 +781,7 @@ export default function BotPanel({
                                             {r.status === "qualified"
                                                 ? "Qualified"
                                                 : r.status === "collecting"
-                                                    ? `Collecting evidence (${r.n}/${scanValues.minShadowTrades})`
+                                                    ? `Collecting evidence (${r.n}/${neededTrades})`
                                                     : "Below break-even"}
                                         </td>
                                     </tr>

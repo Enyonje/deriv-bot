@@ -30,9 +30,12 @@ const workerLockDatabaseUrl = process.env.WORKER_LOCK_DATABASE_URL || process.en
 const sslConfig = process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false };
 
 const configuredHealthPort = Number.parseInt(process.env.PORT || '', 10);
-const healthPort = Number.isInteger(configuredHealthPort) && configuredHealthPort > 0
-  ? configuredHealthPort
-  : 10000;
+const healthPort =
+  Number.isInteger(configuredHealthPort) && configuredHealthPort > 0 ? configuredHealthPort : 10000;
+
+const parsedLockId = Number.parseInt(process.env.WORKER_LOCK_ID || '', 10);
+const WORKER_LOCK_ID =
+  Number.isSafeInteger(parsedLockId) && parsedLockId > 0 ? parsedLockId : 726381042;
 
 const pool = new Pool({
   connectionString: workerDatabaseUrl,
@@ -70,15 +73,16 @@ let lastShadow: ShadowState | null = null;
 let lastCommand = '';
 let lockClient: Client | null = null;
 let hasWorkerLock = false;
-const WORKER_LOCK_ID = 726381042;
 
 const healthServer = createServer((_req, res) => {
-    res.writeHead(200, { 'Content-Type': 'application/json' });
-    res.end(JSON.stringify({
+  res.writeHead(200, { 'Content-Type': 'application/json' });
+  res.end(
+    JSON.stringify({
       ok: true,
       status: String((snapshot as { phase?: unknown }).phase || 'stopped'),
       locked: hasWorkerLock,
-    }));
+    })
+  );
 });
 
 healthServer.on('error', (error) => {
@@ -89,6 +93,16 @@ healthServer.on('error', (error) => {
 healthServer.listen(healthPort, '0.0.0.0', () => {
   console.log(`[worker] health server listening on port ${healthPort}`);
 });
+
+async function closeHealthServer(): Promise<void> {
+  await new Promise<void>((resolve) => {
+    try {
+      healthServer.close(() => resolve());
+    } catch {
+      resolve();
+    }
+  });
+}
 
 const TRANSIENT_DB_CODES = new Set([
   '57P01',
@@ -255,7 +269,9 @@ async function acquireWorkerLock(): Promise<void> {
       [WORKER_LOCK_ID]
     );
     if (!result.rows[0]?.locked) {
-      throw new Error('Another Deriv Bot worker already holds the database advisory lock. Stop the other worker first.');
+      throw new Error(
+        'Another Deriv Bot worker already holds the database advisory lock. Stop the other worker first.'
+      );
     }
     lockClient = client;
     hasWorkerLock = true;
@@ -503,9 +519,9 @@ async function stopRuntime() {
 
 async function startRuntime(creds: Account, config: RuntimeConfig, shadow: ShadowState | null) {
   if (engine?.isActive) return;
-  if (creds.accountType === 'real') {
+  if (creds.accountType === 'real' && process.env.DERIV_ALLOW_REAL !== 'true') {
     throw new Error(
-      'Real-money trading is locked. Complete extended demo validation and explicitly review the risk controls before enabling real execution.'
+      'Real-money trading on the worker is disabled. Set DERIV_ALLOW_REAL=true in the worker environment after validating on demo.'
     );
   }
   if (!config.scan || !config.symbols?.length) {
@@ -567,13 +583,16 @@ async function pollCommand() {
           if (!row) return;
           const commandKey = `${row.desired_running}:${row.updated_at?.toISOString?.() || row.updated_at}`;
           if (commandKey === lastCommand) return;
-          lastCommand = commandKey;
 
           if (!row.desired_running) {
+            lastCommand = commandKey;
             if (engine) await stopRuntime();
             return;
           }
-          if (engine?.isActive) return;
+          if (engine?.isActive) {
+            lastCommand = commandKey;
+            return;
+          }
 
           try {
             if (!row.account_ciphertext || !row.config) {
@@ -586,11 +605,13 @@ async function pollCommand() {
                 ? (row.shadow_state as ShadowState)
                 : null;
             await startRuntime(creds, config, shadow);
+            lastCommand = commandKey;
           } catch (error) {
             const message = formatErrorDetail(error);
             logs = [...logs.slice(-199), `[${new Date().toISOString()}] Startup failed: ${message}`];
             console.error('[worker] startup failed:', message);
             if (!isTransientDbError(error)) {
+              lastCommand = commandKey;
               await c.query(
                 "UPDATE bot_runtime SET desired_running=false,status='error',logs=$1::jsonb,updated_at=NOW() WHERE id=1",
                 [JSON.stringify(logs)]
@@ -669,6 +690,7 @@ async function main() {
     } finally {
       await closeLockClient();
       await pool.end().catch(() => undefined);
+      await closeHealthServer();
       process.exit(0);
     }
   }
@@ -687,5 +709,6 @@ void main().catch(async (error) => {
   if (lockRetryTimer) clearTimeout(lockRetryTimer);
   await closeLockClient();
   await pool.end().catch(() => undefined);
+  await closeHealthServer();
   process.exitCode = 1;
 });
