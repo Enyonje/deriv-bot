@@ -33,16 +33,16 @@ export async function POST(req: Request) {
     const worker = await db.query('SELECT worker_heartbeat_at FROM bot_runtime WHERE id=1');
     const heartbeat = worker.rows[0]?.worker_heartbeat_at ? new Date(worker.rows[0].worker_heartbeat_at).getTime() : 0;
     if (!heartbeat || Date.now() - heartbeat >= 15000) {
-      return jsonError(503, 'Your local trading worker is offline. Start it on your computer with npm run worker:start, then try again.', true);
+      return jsonError(503, 'The Render background worker is not reporting a heartbeat. Check that the Render worker is running and connected to the same Neon database as Vercel.', true);
     }
     const existing = await db.query('SELECT desired_running,status FROM bot_runtime WHERE id=1');
-    if (existing.rows[0]?.desired_running || existing.rows[0]?.status === 'running') return jsonError(409, 'A local worker trading session is already active. Stop it before starting another.');
+    if (existing.rows[0]?.desired_running || existing.rows[0]?.status === 'running') return jsonError(409, 'A background worker trading session is already active. Stop it before starting another.');
     const config = { settings: body.settings, scan: body.scan || null, symbols: Array.isArray(body.symbols) ? body.symbols : [], currency: body.currency };
     await db.query(`INSERT INTO bot_runtime(id,desired_running,status,account_ciphertext,config,updated_at)
       VALUES(1,true,'queued',$1,$2::jsonb,NOW())
       ON CONFLICT(id) DO UPDATE SET desired_running=true,status='queued',account_ciphertext=EXCLUDED.account_ciphertext,config=EXCLUDED.config,updated_at=NOW()`,
       [encryptWorkerValue(account), JSON.stringify(config)]);
-    return jsonOk({ ok: true, status: 'queued', message: 'Your local trading worker is starting the trading session.' });
+    return jsonOk({ ok: true, status: 'queued', message: 'The Render background worker is receiving the trading session request.' });
   } catch (error) {
     console.error('[worker] start request failed:', error instanceof Error ? error.message : 'unknown');
     return jsonError(503, error instanceof Error ? error.message : 'Could not queue the worker.', true);

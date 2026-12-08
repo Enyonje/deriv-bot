@@ -1,9 +1,3 @@
-databases:
-  - name: deriv-bot-db
-    plan: basic-256mb
-    databaseName: derivbot
-    user: derivbot
-
 services:
   - type: worker
     name: deriv-bot-worker
@@ -12,10 +6,10 @@ services:
     buildCommand: npm install
     startCommand: npm run worker:start
     envVars:
-      - key: DATABASE_URL
-        fromDatabase:
-          name: deriv-bot-db
-          property: connectionString
+      - key: WORKER_DATABASE_URL
+        sync: false
+      - key: WORKER_LOCK_DATABASE_URL
+        sync: false
       - key: WORKER_ENCRYPTION_KEY
         sync: false
       - key: DERIV_API_BASE
