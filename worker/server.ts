@@ -1,3 +1,4 @@
+import WebSocket from 'ws';
 import { readFile } from 'node:fs/promises';
 import { Pool, type PoolClient } from 'pg';
 import { decryptWorkerValue } from '../src/lib/workerCrypto';
@@ -136,13 +137,17 @@ async function stopRuntime() {
 }
 async function startRuntime(creds: Account, config: RuntimeConfig, shadow: ShadowState | null) {
   if (engine?.isActive) return;
-  if (creds.accountType === 'real' && process.env.DERIV_ALLOW_REAL !== 'true') throw new Error('Real-money trading is disabled on the worker.');
+  if (creds.accountType === 'real') throw new Error('Real-money trading is locked. Complete extended demo validation and explicitly review the risk controls before enabling real execution.');
+  if (!config.scan || !config.symbols?.length) {
+    throw new Error('Background auto-trading requires the adaptive multi-market evidence-gated scanner. Legacy EMA/RSI auto mode is disabled.');
+  }
+  if (!config.scan.adaptive || !config.scan.requireEvidence) {
+    throw new Error('Automatic scanner requires adaptive evidence-gated mode. Explore mode is disabled; use a demo account.');
+  }
   account = creds; runtimeConfig = config; lastShadow = shadow;
   await connectDeriv(creds);
   const base = { settings: config.settings, currency: config.currency, send, log, onChange: (next: BotSnapshot) => { snapshot = next; void persist().catch((e) => console.error('[worker] snapshot persistence failed:', e instanceof Error ? e.message : 'unknown')); } };
-  engine = config.scan && config.symbols?.length
-    ? new ScanEngine({ ...base, scan: config.scan, symbols: config.symbols, shadowState: shadow, onShadowSave: (next) => { lastShadow = next; void persist().catch((e) => console.error('[worker] evidence persistence failed:', e instanceof Error ? e.message : 'unknown')); } })
-    : new TradingEngine({ ...base, symbol: creds.symbol });
+  engine = new ScanEngine({ ...base, scan: config.scan, symbols: config.symbols!, shadowState: shadow, onShadowSave: (next) => { lastShadow = next; void persist().catch((e) => console.error('[worker] evidence persistence failed:', e instanceof Error ? e.message : 'unknown')); } });
   engine.start(); log('Background trading session started. It is independent of the browser connection.');
   await pool.query("UPDATE bot_runtime SET status='running',updated_at=NOW() WHERE id=1");
 }

@@ -49,6 +49,7 @@ export interface BotSnapshot {
 export interface StrategyRow {
     symbol: string;
     strategyId: string;
+    side?: "CALL" | "PUT";
     label: string;
     n: number;
     wins: number;

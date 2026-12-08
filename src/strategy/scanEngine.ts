@@ -54,7 +54,7 @@ interface EligibleSignal {
     n?: number;
 }
 
-const keyOf = (symbol: string, id: string) => `${symbol}|${id}`;
+const keyOf = (symbol: string, id: string, side?: Side) => `${symbol}|${id}${side ? `|${side}` : ""}`;
 
 /**
  * Institutional-Grade Multi-Market Scanning Engine.
@@ -111,7 +111,7 @@ export class ScanEngine implements BotEngine {
             this.symbolStats.set(symbol, { trades: 0, wins: 0 });
         });
 
-        const comparisons = Math.max(1, deps.symbols.length * ALL_STRATEGY_IDS.length);
+        const comparisons = Math.max(1, deps.symbols.length * ALL_STRATEGY_IDS.length * 2);
         const alpha = (1 - deps.scan.confidencePct / 100) / comparisons;
         this.z = zOneSided(alpha);
         this.shadow = new ShadowBook(
@@ -137,10 +137,10 @@ export class ScanEngine implements BotEngine {
     private get evidenceNote(): string {
         const s = this.deps.scan;
         return (
-            `A strategy may trade a market only after ${s.minShadowTrades}+ combined paper/live observations there with a cautious win rate ` +
-            `(z=${this.z.toFixed(2)}, ${s.confidencePct}% confidence corrected for ` +
-            `${this.deps.symbols.length * ALL_STRATEGY_IDS.length} comparisons) above ${s.breakevenPct}%` +
-            (s.requireEvidence ? "." : ". Evidence is NOT required in this run (explore mode).")
+            `A direction-specific strategy needs at least ${Math.max(100, s.minShadowTrades)} paper outcomes, ` +
+            `${s.targetWinRatePct}% observed win rate, and a cautious lower bound above ${s.breakevenPct}% ` +
+            `(z=${this.z.toFixed(2)}, corrected for multiple comparisons). Broker settlements are tracked separately; ` +
+            `after 30 live settlements they must also retain a positive cautious edge.`
         );
     }
 
@@ -150,11 +150,24 @@ export class ScanEngine implements BotEngine {
         for (const symbol of this.deps.symbols) {
             if (this.excluded.has(symbol)) continue;
             for (const id of ALL_STRATEGY_IDS) {
-                const st = this.shadow.stats(keyOf(symbol, id), this.z);
-                const status: StrategyRow["status"] =
-                    st.n < s.minShadowTrades ? "collecting" : (st.lowerPct ?? 0) > s.breakevenPct ? "qualified" : "below_breakeven";
-                const live = this.shadow.liveSample(keyOf(symbol, id));
-                rows.push({ symbol, strategyId: id, label: STRATEGY_LABELS[id], n: st.n, wins: st.wins, liveTrades: live.n, liveWins: live.wins, winRatePct: st.winRatePct, lowerPct: st.lowerPct, status });
+                for (const side of ["CALL", "PUT"] as const) {
+                    const key = keyOf(symbol, id, side);
+                    const st = this.shadow.stats(key, this.z);
+                    const live = this.shadow.liveStats(key, this.z);
+                    const enoughPaper = st.n >= Math.max(100, s.minShadowTrades);
+                    const paperQualified = enoughPaper &&
+                        (st.winRatePct ?? 0) >= s.targetWinRatePct &&
+                        (st.lowerPct ?? 0) > s.breakevenPct;
+                    const liveFailed = live.n >= 30 && ((live.lowerPct ?? 0) <= s.breakevenPct || live.netProfit === null || (live.netProfit ?? -1) <= 0);
+                    const status: StrategyRow["status"] = liveFailed
+                        ? "below_breakeven"
+                        : paperQualified ? "qualified" : enoughPaper ? "below_breakeven" : "collecting";
+                    rows.push({
+                        symbol, strategyId: id, side, label: STRATEGY_LABELS[id],
+                        n: st.n, wins: st.wins, liveTrades: live.n, liveWins: live.wins,
+                        winRatePct: st.winRatePct, lowerPct: st.lowerPct, status
+                    });
+                }
             }
         }
         const rank = (r: StrategyRow) => (r.status === "qualified" ? 2 : r.n > 0 ? 1 : 0);
@@ -416,12 +429,14 @@ export class ScanEngine implements BotEngine {
         const pool = this.pools.get(symbol);
         if (!pool) return;
         for (const id of pool.ids) {
-            if (this.shadow.onTick(keyOf(symbol, id), price, epoch)) this.shadowResolved++;
+            for (const side of ["CALL", "PUT"] as const) {
+                if (this.shadow.onTick(keyOf(symbol, id, side), price, epoch)) this.shadowResolved++;
+            }
         }
         for (const sig of pool.update(price)) {
-            this.shadow.open(keyOf(symbol, sig.strategyId), sig.side, price, epoch);
+            this.shadow.open(keyOf(symbol, sig.strategyId, sig.side), sig.side, price, epoch);
             if (listening) {
-                this.signals.set(keyOf(symbol, sig.strategyId), {
+                this.signals.set(keyOf(symbol, sig.strategyId, sig.side), {
                     symbol,
                     strategyId: sig.strategyId,
                     side: sig.side,
@@ -444,9 +459,12 @@ export class ScanEngine implements BotEngine {
         const s = this.deps.scan;
         const best = new Map<string, EligibleSignal>();
         for (const [, info] of fresh) {
-            const st = this.shadow.stats(keyOf(info.symbol, info.strategyId), this.z);
-            if (st.n < s.minShadowTrades || st.lowerPct === null) continue;
-            if (s.requireEvidence && st.lowerPct <= s.breakevenPct) continue;
+            const key = keyOf(info.symbol, info.strategyId, info.side);
+            const st = this.shadow.stats(key, this.z);
+            const live = this.shadow.liveStats(key, this.z);
+            if (st.n < Math.max(100, s.minShadowTrades) || st.lowerPct === null) continue;
+            if ((st.winRatePct ?? 0) < s.targetWinRatePct || st.lowerPct <= s.breakevenPct) continue;
+            if (live.n >= 30 && ((live.lowerPct ?? 0) <= s.breakevenPct || live.netProfit === null || (live.netProfit ?? -1) <= 0)) continue;
             const cur = best.get(info.symbol);
             if (!cur || st.lowerPct > (cur.lower ?? -1)) best.set(info.symbol, { info, lower: st.lowerPct, n: st.n });
         }
@@ -460,13 +478,13 @@ export class ScanEngine implements BotEngine {
         let bestText = "no paper results yet";
         let bestLower = -1;
         for (const [, info] of fresh) {
-            const st = this.shadow.stats(keyOf(info.symbol, info.strategyId), this.z);
+            const st = this.shadow.stats(keyOf(info.symbol, info.strategyId, info.side), this.z);
             if (st.lowerPct !== null && st.lowerPct > bestLower) {
                 bestLower = st.lowerPct;
                 bestText = `best is ${STRATEGY_LABELS[info.strategyId as StrategyId] ?? info.strategyId} on ${info.symbol} at ${st.lowerPct.toFixed(1)}% over ${st.n} paper trades`;
             }
         }
-        this.decision = `Signals detected, awaiting statistical confidence threshold (${bestText}; needs ${s.minShadowTrades}+ trades > ${s.breakevenPct}%). Holding.`;
+        this.decision = `Signals detected, awaiting statistical confidence threshold (${bestText}; needs ${Math.max(100, s.minShadowTrades)}+ paper trades, ${s.targetWinRatePct}% observed wins, and cautious lower bound > ${s.breakevenPct}%). Holding.`;
         this.deps.log(`🔎 [Scanner] ${this.decision}`);
     }
 
@@ -753,12 +771,13 @@ export class ScanEngine implements BotEngine {
         this.risk.recordResult(profit);
 
         // Learn from the broker-confirmed result, not a guessed outcome. Update the exact
-        // market/strategy pair and persist immediately so a refresh does not lose learning.
-        if (this.adaptive && trade.strategyId && this.shadow.recordLiveResult(keyOf(trade.symbol, trade.strategyId), profit)) {
+        // market/strategy/direction pair and persist immediately so a refresh does not lose learning.
+        if (this.adaptive && trade.strategyId && this.shadow.recordLiveResult(keyOf(trade.symbol, trade.strategyId, trade.side), profit)) {
             this.saveShadow();
-            const learned = this.shadow.stats(keyOf(trade.symbol, trade.strategyId), this.z);
-            const live = this.shadow.liveSample(keyOf(trade.symbol, trade.strategyId));
-            this.deps.log(`🧠 Learning updated: ${STRATEGY_LABELS[trade.strategyId as StrategyId] ?? trade.strategyId} on ${trade.symbol} — ${live.wins}/${live.n} verified live wins; combined evidence ${learned.wins}/${learned.n} (${learned.winRatePct?.toFixed(1) ?? "—"}%, cautious lower bound ${learned.lowerPct?.toFixed(1) ?? "—"}%).`);
+            const key = keyOf(trade.symbol, trade.strategyId, trade.side);
+            const paper = this.shadow.stats(key, this.z);
+            const live = this.shadow.liveStats(key, this.z);
+            this.deps.log(`🧠 Learning updated: ${STRATEGY_LABELS[trade.strategyId as StrategyId] ?? trade.strategyId} ${trade.side} on ${trade.symbol} — broker-confirmed ${live.wins}/${live.n} wins (cautious lower bound ${live.lowerPct?.toFixed(1) ?? "—"}%); paper ${paper.wins}/${paper.n} (${paper.winRatePct?.toFixed(1) ?? "—"}%).`);
         }
 
         const stat = this.symbolStats.get(trade.symbol);

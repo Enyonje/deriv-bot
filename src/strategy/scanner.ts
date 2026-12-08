@@ -219,7 +219,7 @@ export function pickBestEdge(candidates: Candidate[], maxMarginPct: number, requ
         r.expectedValue !== null &&
         Number.isFinite(r.expectedValue) &&
         (requireEvidence ? r.edge > 0 : r.edge >= 0) &&
-        r.expectedValue >= 0; // Strict non-negative Expected Value gate
+        r.expectedValue >= (r.c.side === "CALL" ? r.c.call?.askPrice ?? Infinity : r.c.put?.askPrice ?? Infinity) * 0.02; // Require at least 2% expected return on stake, not merely break-even.
 
     const ok = rows
         .filter(qualifies)
@@ -233,7 +233,7 @@ export function pickBestEdge(candidates: Candidate[], maxMarginPct: number, requ
 
     if (best) {
         const label = best.c.strategyLabel ? ` via ${best.c.strategyLabel}` : "";
-        const evText = best.expectedValue !== null ? ` (EV: ${best.expectedValue >= 0 ? "+" : ""}${best.expectedValue.toFixed(2)})` : "";
+        const evText = best.expectedValue !== null ? ` (EV: ${best.expectedValue >= 0 ? "+" : ""}${best.expectedValue.toFixed(2)}; minimum +2% of stake)` : "";
         return {
             chosen: best.c,
             marginPct: best.margin,

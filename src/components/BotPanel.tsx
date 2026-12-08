@@ -159,13 +159,9 @@ export default function BotPanel({
     const [scanValues, setScanValues] = useState<Record<keyof ScanSettings, string>>(() =>
         toStrings(DEFAULT_SCAN_SETTINGS)
     );
-    const [auto, setAuto] = useState(false);
+    const auto = true;
     const [unit, setUnit] = useState<DurationUnit>(DEFAULT_SCAN_SETTINGS.durationUnit);
-    const [adaptiveOn, setAdaptiveOn] = useState(DEFAULT_SCAN_SETTINGS.adaptive);
-    const [evidenceRequired, setEvidenceRequired] = useState(
-        DEFAULT_SCAN_SETTINGS.requireEvidence
-    );
-
+    const adaptiveOn = true;
     const [notice, setNotice] = useState<string | null>(null);
     const [universe, setUniverse] = useState<string | null>(null);
     const [errors, setErrors] = useState<string[]>([]);
@@ -204,7 +200,7 @@ export default function BotPanel({
 
     const running = phase !== "stopped" && phase !== "halted";
     const stopping = running && phase === "open";
-    const canStart = ws.status === "connected" && !!currency && !running && !blocked;
+    const canStart = ws.status === "connected" && !!currency && !running && !blocked && accountType !== "real";
 
     useEffect(() => {
         onRunningChange?.(running);
@@ -248,13 +244,17 @@ export default function BotPanel({
             universeMarket: universeKey,
             durationUnit: unit,
             adaptive: adaptiveOn,
-            requireEvidence: accountType === "real" ? true : evidenceRequired,
+            requireEvidence: true,
         };
     };
 
     async function handleStart() {
         setNotice(null);
         setErrors([]);
+        if (accountType === "real") {
+            setErrors(["Real-money trading is locked. Use a demo account until extended validation is complete."]);
+            return;
+        }
 
         const parsed = parseSettings();
         let mode: AutoMode | undefined;
@@ -330,13 +330,13 @@ export default function BotPanel({
                     <label className="flex items-start gap-2 text-sm text-slate-800">
                         <input
                             type="checkbox"
-                            checked={auto}
-                            onChange={(e) => setAuto(e.target.checked)}
+                            checked={true}
+                            disabled={true}
                             className="mt-1"
                         />
                         <span>
-                            Multi-market auto-select: scan several markets and choose a candidate automatically.
-                            The bot itself places trades automatically after you press Start bot.
+                            Multi-market auto-select is mandatory for automated trading. The bot will only trade
+                            when the evidence and payout checks pass.
                             <span className="block text-xs text-slate-500">
                                 It compares Deriv&apos;s price on each market. It cannot predict which way a market
                                 will move.
@@ -421,8 +421,8 @@ export default function BotPanel({
                             <label className="flex items-start gap-2 text-sm text-slate-800">
                                 <input
                                     type="checkbox"
-                                    checked={adaptiveOn}
-                                    onChange={(e) => setAdaptiveOn(e.target.checked)}
+                                    checked={true}
+                                    disabled={true}
                                     className="mt-1"
                                 />
                                 <span>
@@ -440,17 +440,16 @@ export default function BotPanel({
                                     <label className="mt-3 flex items-start gap-2 text-sm text-slate-800">
                                         <input
                                             type="checkbox"
-                                            checked={accountType === "real" ? true : evidenceRequired}
-                                            disabled={accountType === "real"}
-                                            onChange={(e) => setEvidenceRequired(e.target.checked)}
+                                            checked={true}
+                                            disabled={true}
                                             className="mt-1"
                                         />
                                         <span>
-                                            Require statistical evidence before trading
-                                            {accountType === "real" ? " (always on for real accounts)" : ""}.
+                                            Require statistical evidence before trading (always on).
                                             <span className="block text-xs text-slate-500">
-                                                Untick on a demo account to let the bot trade the best-ranked strategy once
-                                                it has enough paper trades, even without proof.
+                                                Automatic trading is blocked until each market and direction has at least
+                                                100 paper outcomes, meets the configured win-rate target, and clears the
+                                                conservative break-even test.
                                             </span>
                                         </span>
                                     </label>
@@ -704,8 +703,8 @@ export default function BotPanel({
                                     <th className="py-1 pr-3">Market</th>
                                     <th className="py-1 pr-3">Strategy</th>
                                     <th className="py-1 pr-3">Evidence</th>
-                                    <th className="py-1 pr-3">Live trades</th>
-                                    <th className="py-1 pr-3">Live wins</th>
+                                    <th className="py-1 pr-3">Settled trades</th>
+                                    <th className="py-1 pr-3">Settled wins</th>
                                     <th className="py-1 pr-3">Win rate</th>
                                     <th className="py-1 pr-3">Cautious</th>
                                     <th className="py-1">Status</th>
@@ -714,11 +713,11 @@ export default function BotPanel({
                             <tbody>
                                 {safeStrategies.map((r) => (
                                     <tr
-                                        key={`${r.symbol}|${r.strategyId}`}
+                                        key={`${r.symbol}|${r.strategyId}|${r.side ?? "both"}`}
                                         className="border-t border-slate-100 text-slate-800"
                                     >
                                         <td className="py-1 pr-3">{markets.nameOf(r.symbol)}</td>
-                                        <td className="py-1 pr-3">{r.label}</td>
+                                        <td className="py-1 pr-3">{r.label} · {r.side === "CALL" ? "Higher" : r.side === "PUT" ? "Lower" : "Both"}</td>
                                         <td className="py-1 pr-3 tabular-nums">{r.n}</td>
                                         <td className="py-1 pr-3 tabular-nums">{r.liveTrades ?? 0}</td>
                                         <td className="py-1 pr-3 tabular-nums">{r.liveWins ?? 0}</td>
@@ -743,8 +742,8 @@ export default function BotPanel({
                     </div>
 
                     <p className="mt-1 text-xs text-slate-500">
-                        Paper trades enter on the signal tick; real contracts start on the next tick, so live
-                        results will differ a little.
+                        Paper outcomes are simulated from the signal tick and are not broker results. Live settlements
+                        are evaluated separately; past performance does not guarantee future outcomes.
                     </p>
                 </section>
             )}

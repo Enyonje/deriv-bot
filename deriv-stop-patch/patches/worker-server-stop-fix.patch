@@ -1,0 +1,17 @@
+--- a/worker/server.ts
++++ b/worker/server.ts
+@@
+-let lastCommand = '';
++// The DB updated_at column also changes during ordinary snapshot/log persistence.
++// It must not be used as the command identity, otherwise a stop request can be
++// replayed while stopRuntime() is still waiting for an open contract to settle.
++let lastDesiredRunning: boolean | null = null;
+@@
+-  const commandKey = `${row.desired_running}:${row.updated_at?.toISOString?.() || row.updated_at}`;
+-  if (commandKey === lastCommand) return;
+-  lastCommand = commandKey;
++  // Start/stop is the durable command. Snapshot writes may update updated_at
++  // many times and must not cause the same stop operation to run repeatedly.
++  if (row.desired_running === lastDesiredRunning) return;
++  lastDesiredRunning = row.desired_running;
+*** End Patch

@@ -70,6 +70,8 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
     const start = useCallback(
         async (settings: BotSettings, auto?: AutoMode): Promise<string[]> => {
             const errors = [...validateSettings(settings), ...(auto ? validateScanSettings(auto.scan) : [])];
+            if (!auto) errors.push("Enable the adaptive multi-market scanner. Legacy EMA/RSI auto-trading is disabled.");
+            if (auto && (!auto.scan.adaptive || !auto.scan.requireEvidence)) errors.push("Adaptive statistical evidence gates must remain enabled.");
             if (auto && auto.symbols.length === 0) errors.push("No tradable markets were found in that category.");
             if (errors.length) return errors;
             // Both local engines require a non-null account currency. Narrow it before

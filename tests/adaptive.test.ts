@@ -91,6 +91,28 @@ describe("shadow book", () => {
         assert.deepEqual(restored.stats("k", 1.645), b.stats("k", 1.645));
         assert.equal(new ShadowBook(cfg, { version: 1, results: { k: [true, "x" as never, false] } }).stats("k", 1).n, 2);
     });
+    it("keeps paper observations separate from broker-confirmed settlements", () => {
+        const b = new ShadowBook(cfg);
+        b.open("k", "CALL", 100, 0);
+        b.onTick("k", 101, 1);
+        b.onTick("k", 102, 2);
+        b.recordLiveResult("k", -1);
+        assert.deepEqual([b.stats("k", 1.645).n, b.stats("k", 1.645).wins], [1, 1]);
+        assert.deepEqual([b.liveStats("k", 1.645).n, b.liveStats("k", 1.645).wins], [1, 0]);
+        assert.equal(b.recordLiveResult("k", 0), true);
+        assert.deepEqual([b.liveStats("k", 1.645).n, b.liveStats("k", 1.645).wins], [2, 0]);
+    });
+
+    it("persists actual settled net profit and exposes the last-30 result for a profitability gate", () => {
+        const b = new ShadowBook({ unit: "t", duration: 2, window: 50 });
+        for (let i = 0; i < 30; i++) b.recordLiveResult("k", i < 15 ? 0.9 : -1);
+        const stats = b.liveStats("k", 1.645);
+        assert.equal(stats.n, 30);
+        assert.ok((stats.netProfit ?? 0) < 0);
+        const restored = new ShadowBook({ unit: "t", duration: 2, window: 50 }, JSON.parse(JSON.stringify(b.serialize())));
+        assert.equal(restored.liveStats("k", 1.645).netProfit, stats.netProfit);
+    });
+
 });
 
 describe("pickBestEdge", () => {
@@ -109,6 +131,11 @@ describe("pickBestEdge", () => {
     it("with evidence required, refuses a candidate whose cautious win rate is below break-even", () => {
         // break-even at payout 1.95 is 51.3%; 50% lower bound has no edge
         assert.equal(pickBestEdge([cand("A", 50)], 10, true).chosen, null);
+    });
+
+    it("rejects a positive but too-small expected edge below the 2% stake safety buffer", () => {
+        // 52% cautious probability at 1.95 payout is positive EV, but less than 2% of stake.
+        assert.equal(pickBestEdge([cand("A", 52)], 10, true).chosen, null);
     });
 
     it("explore mode still rejects negative expected value and respects the margin cap", () => {

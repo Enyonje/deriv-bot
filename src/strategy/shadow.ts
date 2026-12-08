@@ -13,8 +13,10 @@ export interface ShadowState {
     version: 1 | 2;
     /** Forward-tested paper outcomes, kept separate from actual broker settlements. */
     results: Record<string, boolean[]>;
-    /** Verified live Deriv settlements, keyed by market and strategy. */
+    /** Verified Deriv broker settlements, keyed by market, strategy and direction. */
     liveResults?: Record<string, boolean[]>;
+    /** Actual settled net profit, in account currency, aligned with liveResults. */
+    liveProfit?: Record<string, number[]>;
 }
 
 interface PendingShadow {
@@ -29,6 +31,7 @@ export interface ShadowStats {
     wins: number;
     winRatePct: number | null;
     lowerPct: number | null;
+    netProfit?: number | null;
 }
 
 /**
@@ -42,6 +45,7 @@ export class ShadowBook {
     private readonly pending = new Map<string, PendingShadow>();
     private readonly results = new Map<string, boolean[]>();
     private readonly liveResults = new Map<string, boolean[]>();
+    private readonly liveProfit = new Map<string, number[]>();
 
     constructor(private readonly cfg: ShadowConfig, state?: ShadowState | null) {
         if ((state?.version === 1 || state?.version === 2) && state.results) {
@@ -50,6 +54,9 @@ export class ShadowBook {
             }
             for (const [key, list] of Object.entries(state.liveResults ?? {})) {
                 if (Array.isArray(list)) this.liveResults.set(key, list.filter((x) => typeof x === "boolean").slice(-cfg.window));
+            }
+            for (const [key, list] of Object.entries(state.liveProfit ?? {})) {
+                if (Array.isArray(list)) this.liveProfit.set(key, list.filter((x) => typeof x === "number" && Number.isFinite(x)).slice(-cfg.window));
             }
         }
     }
@@ -81,19 +88,35 @@ export class ShadowBook {
 
     /** Incorporates a settled broker outcome immediately; unknown/pending trades must never be recorded. */
     recordLiveResult(key: string, profit: number): boolean {
-        if (!Number.isFinite(profit) || profit === 0) return false;
+        if (!Number.isFinite(profit)) return false;
         const list = this.liveResults.get(key) ?? [];
+        // A zero-profit settlement is not a win for a binary contract and must not inflate the rate.
         list.push(profit > 0);
         while (list.length > this.cfg.window) list.shift();
         this.liveResults.set(key, list);
+        const profits = this.liveProfit.get(key) ?? [];
+        profits.push(profit);
+        while (profits.length > this.cfg.window) profits.shift();
+        this.liveProfit.set(key, profits);
         return true;
     }
 
+    /** Paper evidence only. Never blend simulated outcomes with broker settlements. */
     stats(key: string, z: number): ShadowStats {
-        const list = [...(this.results.get(key) ?? []), ...(this.liveResults.get(key) ?? [])];
+        const list = this.results.get(key) ?? [];
         const n = list.length;
         const wins = list.filter(Boolean).length;
         return { n, wins, winRatePct: n ? (wins / n) * 100 : null, lowerPct: wilsonLowerPct(wins, n, z) };
+    }
+
+    /** Broker-confirmed outcomes only; used as a separate live-performance safety gate. */
+    liveStats(key: string, z: number): ShadowStats {
+        const list = this.liveResults.get(key) ?? [];
+        const n = list.length;
+        const wins = list.filter(Boolean).length;
+        const profits = this.liveProfit.get(key) ?? [];
+        const recentNet = profits.slice(-30).reduce((sum, value) => sum + value, 0);
+        return { n, wins, winRatePct: n ? (wins / n) * 100 : null, lowerPct: wilsonLowerPct(wins, n, z), netProfit: profits.length >= 30 ? Number(recentNet.toFixed(8)) : null };
     }
 
     liveSample(key: string): { n: number; wins: number } {
@@ -102,6 +125,6 @@ export class ShadowBook {
     }
 
     serialize(): ShadowState {
-        return { version: 2, results: Object.fromEntries(this.results), liveResults: Object.fromEntries(this.liveResults) };
+        return { version: 2, results: Object.fromEntries(this.results), liveResults: Object.fromEntries(this.liveResults), liveProfit: Object.fromEntries(this.liveProfit) };
     }
 }
