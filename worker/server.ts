@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
+import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { Pool, type PoolClient } from 'pg';
+import { Client, Pool, type PoolClient } from 'pg';
 import { decryptWorkerValue } from '../src/lib/workerCrypto';
 import { ScanEngine } from '../src/strategy/scanEngine';
 import type { BotEngine, BotSnapshot } from '../src/strategy/engine';
@@ -22,16 +23,30 @@ interface RuntimeConfig {
   currency: string;
 }
 
-// The persistent worker needs a direct Neon connection for its session-level
-// advisory lock. Keep DATABASE_URL pooled for the web app; set WORKER_DATABASE_URL
-// to Neon’s direct (non-pooler) connection string for this process.
+const healthPort = Number(process.env.PORT || 0);
+if (healthPort > 0) {
+  createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(
+      JSON.stringify({
+        ok: true,
+        status: (snapshot as { phase?: string }).phase || 'stopped',
+        locked: hasWorkerLock,
+      })
+    );
+  }).listen(healthPort, '0.0.0.0', () => {
+    console.log(`[worker] health server listening on port ${healthPort}`);
+  });
+}
+
 const workerDatabaseUrl = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
+const sslConfig = process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false };
 
 const pool = new Pool({
   connectionString: workerDatabaseUrl,
-  ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
-  max: 2,
-  idleTimeoutMillis: 20_000,
+  ssl: sslConfig,
+  max: 4,
+  idleTimeoutMillis: 30_000,
   connectionTimeoutMillis: 30_000,
   keepAlive: true,
 });
@@ -61,7 +76,8 @@ let account: Account | null = null;
 let reconnectAttempt = 0;
 let lastShadow: ShadowState | null = null;
 let lastCommand = '';
-let workerLock: PoolClient | null = null;
+let lockClient: Client | null = null;
+let hasWorkerLock = false;
 const WORKER_LOCK_ID = 726381042;
 
 const TRANSIENT_DB_CODES = new Set([
@@ -129,22 +145,18 @@ async function queryWithRetry<T>(fn: () => Promise<T>, retries = 2): Promise<T> 
 
 async function withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T> {
   const client = await pool.connect();
+  let clientSocketBroken = false;
   const onClientError = (err: Error) => {
+    clientSocketBroken = true;
     console.error('[worker] pg client error:', formatErrorDetail(err));
   };
   client.on('error', onClientError);
-  let shouldDestroy = false;
   try {
     return await fn(client);
-  } catch (error) {
-    if (isTransientDbError(error)) {
-      shouldDestroy = true;
-    }
-    throw error;
   } finally {
     client.removeListener('error', onClientError);
     try {
-      client.release(shouldDestroy);
+      client.release(clientSocketBroken);
     } catch {
       /* already released */
     }
@@ -167,11 +179,29 @@ async function initDb() {
   );
 }
 
+async function closeLockClient(): Promise<void> {
+  hasWorkerLock = false;
+  const current = lockClient;
+  lockClient = null;
+  if (current) {
+    try {
+      await current.query('SELECT pg_advisory_unlock($1)', [WORKER_LOCK_ID]);
+    } catch {
+      /* ignore */
+    }
+    try {
+      await current.end();
+    } catch {
+      /* ignore */
+    }
+  }
+}
+
 function scheduleLockRetry() {
-  if (shuttingDown || lockRetryTimer || workerLock) return;
+  if (shuttingDown || lockRetryTimer || hasWorkerLock) return;
   lockRetryTimer = setTimeout(async () => {
     lockRetryTimer = null;
-    if (shuttingDown || workerLock) return;
+    if (shuttingDown || hasWorkerLock) return;
     try {
       await acquireWorkerLock();
     } catch (err) {
@@ -183,43 +213,39 @@ function scheduleLockRetry() {
 
 async function acquireWorkerLock(): Promise<void> {
   if (shuttingDown) return;
-  if (workerLock) {
-    try {
-      workerLock.release(true);
-    } catch {
-      /* ignore */
-    }
-    workerLock = null;
-  }
-  const client = await pool.connect();
+  await closeLockClient();
+
+  const client = new Client({
+    connectionString: workerDatabaseUrl,
+    ssl: sslConfig,
+    connectionTimeoutMillis: 30_000,
+    keepAlive: true,
+  });
+
   client.on('error', (err) => {
     console.error('[worker] advisory lock client error:', formatErrorDetail(err));
-    if (workerLock === client) {
-      workerLock = null;
-      try {
-        client.release(true);
-      } catch {
-        /* ignore */
-      }
+    if (lockClient === client) {
+      lockClient = null;
+      hasWorkerLock = false;
       scheduleLockRetry();
     }
   });
+
+  await client.connect();
   try {
     const result = await client.query<{ locked: boolean }>('SELECT pg_try_advisory_lock($1) AS locked', [
       WORKER_LOCK_ID,
     ]);
     if (!result.rows[0]?.locked) {
+      await client.end().catch(() => undefined);
       throw new Error(
         'Another Deriv Bot worker is already connected to this Neon database. Stop the other worker first.'
       );
     }
-    workerLock = client;
+    lockClient = client;
+    hasWorkerLock = true;
   } catch (error) {
-    try {
-      client.release(true);
-    } catch {
-      /* ignore */
-    }
+    await client.end().catch(() => undefined);
     throw error;
   }
 }
@@ -626,19 +652,7 @@ async function main() {
     } catch {
       /* ignore during shutdown */
     } finally {
-      if (workerLock) {
-        try {
-          await workerLock.query('SELECT pg_advisory_unlock($1)', [WORKER_LOCK_ID]);
-        } catch {
-          /* connection is closing */
-        }
-        try {
-          workerLock.release(true);
-        } catch {
-          /* ignore */
-        }
-        workerLock = null;
-      }
+      await closeLockClient();
       await pool.end().catch(() => undefined);
       process.exit(0);
     }
@@ -656,19 +670,7 @@ void main().catch(async (error) => {
   console.error('[worker] fatal startup error:', formatErrorDetail(error));
   if (pollTimer) clearTimeout(pollTimer);
   if (lockRetryTimer) clearTimeout(lockRetryTimer);
-  if (workerLock) {
-    try {
-      await workerLock.query('SELECT pg_advisory_unlock($1)', [WORKER_LOCK_ID]);
-    } catch {
-      /* connection is closing */
-    }
-    try {
-      workerLock.release(true);
-    } catch {
-      /* ignore */
-    }
-    workerLock = null;
-  }
+  await closeLockClient();
   await pool.end().catch(() => undefined);
   process.exitCode = 1;
 });
