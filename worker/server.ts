@@ -1,6 +1,7 @@
 import WebSocket from 'ws';
+import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
-import { Client, Pool } from 'pg';
+import { Client, Pool, type PoolClient } from 'pg';
 import { decryptWorkerValue } from '../src/lib/workerCrypto';
 import { ScanEngine } from '../src/strategy/scanEngine';
 import type { BotEngine, BotSnapshot } from '../src/strategy/engine';
@@ -22,16 +23,21 @@ interface RuntimeConfig {
   currency: string;
 }
 
-// The persistent worker needs a direct Neon connection for its session-level
-// advisory lock. Keep DATABASE_URL pooled for the web app; set WORKER_DATABASE_URL
-// to Neon’s direct (non-pooler) connection string for this process.
+// Use the pooled Neon URL for normal queries and a direct URL for the
+// session-level advisory lock. Both may fall back to DATABASE_URL.
 const workerDatabaseUrl = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
 const workerLockDatabaseUrl = process.env.WORKER_LOCK_DATABASE_URL || process.env.DATABASE_URL;
+const sslConfig = process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false };
+
+const configuredHealthPort = Number.parseInt(process.env.PORT || '', 10);
+const healthPort = Number.isInteger(configuredHealthPort) && configuredHealthPort > 0
+  ? configuredHealthPort
+  : 10000;
 
 const pool = new Pool({
   connectionString: workerDatabaseUrl,
-  ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
-  max: 2,
+  ssl: sslConfig,
+  max: 4,
   idleTimeoutMillis: 20_000,
   connectionTimeoutMillis: 30_000,
   keepAlive: true,
@@ -62,8 +68,27 @@ let account: Account | null = null;
 let reconnectAttempt = 0;
 let lastShadow: ShadowState | null = null;
 let lastCommand = '';
-let workerLock: Client | null = null;
+let lockClient: Client | null = null;
+let hasWorkerLock = false;
 const WORKER_LOCK_ID = 726381042;
+
+const healthServer = createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      ok: true,
+      status: String((snapshot as { phase?: unknown }).phase || 'stopped'),
+      locked: hasWorkerLock,
+    }));
+});
+
+healthServer.on('error', (error) => {
+  console.error('[worker] health server failed to bind:', formatErrorDetail(error));
+  process.exitCode = 1;
+});
+
+healthServer.listen(healthPort, '0.0.0.0', () => {
+  console.log(`[worker] health server listening on port ${healthPort}`);
+});
 
 const TRANSIENT_DB_CODES = new Set([
   '57P01',
@@ -155,7 +180,7 @@ async function withClient<T>(fn: (client: PoolClient) => Promise<T>): Promise<T>
 async function initDb() {
   if (!workerDatabaseUrl) {
     throw new Error(
-      'WORKER_DATABASE_URL (or DATABASE_URL fallback) is required. Configure it with the same Neon pooled connection used by Vercel.'
+      'WORKER_DATABASE_URL (or DATABASE_URL fallback) is required. Configure a reachable Neon connection string in the worker environment.'
     );
   }
   if (!process.env.WORKER_ENCRYPTION_KEY) {
@@ -168,11 +193,28 @@ async function initDb() {
   );
 }
 
+async function closeLockClient(): Promise<void> {
+  hasWorkerLock = false;
+  const current = lockClient;
+  lockClient = null;
+  if (!current) return;
+  try {
+    await current.query('SELECT pg_advisory_unlock($1)', [WORKER_LOCK_ID]);
+  } catch {
+    // Closing the PostgreSQL session also releases its advisory lock.
+  }
+  try {
+    await current.end();
+  } catch {
+    // Ignore shutdown/network errors while closing the lock connection.
+  }
+}
+
 function scheduleLockRetry() {
-  if (shuttingDown || lockRetryTimer || workerLock) return;
+  if (shuttingDown || lockRetryTimer || hasWorkerLock) return;
   lockRetryTimer = setTimeout(async () => {
     lockRetryTimer = null;
-    if (shuttingDown || workerLock) return;
+    if (shuttingDown || hasWorkerLock) return;
     try {
       await acquireWorkerLock();
     } catch (err) {
@@ -182,42 +224,30 @@ function scheduleLockRetry() {
   }, 5000);
 }
 
-async function closeWorkerLock(): Promise<void> {
-  const current = workerLock;
-  workerLock = null;
-  if (!current) return;
-  try {
-    await current.query('SELECT pg_advisory_unlock($1)', [WORKER_LOCK_ID]);
-  } catch {
-    /* lock is released automatically if the connection has failed */
-  }
-  try {
-    await current.end();
-  } catch {
-    /* connection may already be closed */
-  }
-}
-
 async function acquireWorkerLock(): Promise<void> {
   if (shuttingDown) return;
+  await closeLockClient();
   if (!workerLockDatabaseUrl) {
     throw new Error('WORKER_LOCK_DATABASE_URL (or DATABASE_URL fallback) is required.');
   }
-  await closeWorkerLock();
+
   const client = new Client({
     connectionString: workerLockDatabaseUrl,
-    ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
-    connectionTimeoutMillis: 30000,
+    ssl: sslConfig,
+    connectionTimeoutMillis: 30_000,
     keepAlive: true,
   });
+
   client.on('error', (err) => {
     console.error('[worker] advisory lock client error:', formatErrorDetail(err));
-    if (workerLock === client) {
-      workerLock = null;
+    if (lockClient === client) {
+      lockClient = null;
+      hasWorkerLock = false;
       void client.end().catch(() => undefined);
       scheduleLockRetry();
     }
   });
+
   await client.connect();
   try {
     const result = await client.query<{ locked: boolean }>(
@@ -225,10 +255,10 @@ async function acquireWorkerLock(): Promise<void> {
       [WORKER_LOCK_ID]
     );
     if (!result.rows[0]?.locked) {
-      throw new Error('Another Deriv Bot worker already holds the database lock. Stop the other worker first.');
+      throw new Error('Another Deriv Bot worker already holds the database advisory lock. Stop the other worker first.');
     }
-    workerLock = client;
-    console.log('[worker] database advisory lock acquired.');
+    lockClient = client;
+    hasWorkerLock = true;
   } catch (error) {
     await client.end().catch(() => undefined);
     throw error;
@@ -488,7 +518,7 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
   }
   const effectiveScan: ScanSettings = {
     ...config.scan,
-    requireEvidence: creds.accountType === 'real' ? true : Boolean(config.scan.requireEvidence),
+    requireEvidence: Boolean(config.scan.requireEvidence),
   };
 
   account = creds;
@@ -637,7 +667,7 @@ async function main() {
     } catch {
       /* ignore during shutdown */
     } finally {
-      await closeWorkerLock();
+      await closeLockClient();
       await pool.end().catch(() => undefined);
       process.exit(0);
     }
@@ -655,7 +685,7 @@ void main().catch(async (error) => {
   console.error('[worker] fatal startup error:', formatErrorDetail(error));
   if (pollTimer) clearTimeout(pollTimer);
   if (lockRetryTimer) clearTimeout(lockRetryTimer);
-  await closeWorkerLock();
+  await closeLockClient();
   await pool.end().catch(() => undefined);
   process.exitCode = 1;
 });
