@@ -60,7 +60,7 @@ let runtimeConfig: RuntimeConfig | null = null;
 let account: Account | null = null;
 let reconnectAttempt = 0;
 let lastShadow: ShadowState | null = null;
-let lastDesiredRunning: boolean | null = null;
+let lastCommand = '';
 let workerLock: PoolClient | null = null;
 const WORKER_LOCK_ID = 726381042;
 
@@ -477,7 +477,7 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
   }
   const effectiveScan: ScanSettings = {
     ...config.scan,
-    requireEvidence: creds.accountType === 'real' ? true : Boolean(config.scan.requireEvidence),
+    requireEvidence: Boolean(config.scan.requireEvidence),
   };
 
   account = creds;
@@ -515,75 +515,50 @@ async function pollCommand() {
   if (polling || shuttingDown) return;
   polling = true;
   try {
-    // Read the command and release the DB client before executing it. The
-    // worker holds one pool connection for its advisory lock; keeping this
-    // polling client checked out while stopRuntime() requests another client
-    // exhausts a max=2 pool and makes the Stop operation hang.
-    const row = await queryWithRetry(
+    await queryWithRetry(
       () =>
         withClient(async (c) => {
           await c.query('UPDATE bot_runtime SET worker_heartbeat_at=NOW() WHERE id=1');
           const result = await c.query(
-            'SELECT desired_running,account_ciphertext,config,shadow_state FROM bot_runtime WHERE id=1'
+            'SELECT desired_running,account_ciphertext,config,shadow_state,updated_at FROM bot_runtime WHERE id=1'
           );
-          return result.rows[0] || null;
+          const row = result.rows[0];
+          if (!row) return;
+          const commandKey = `${row.desired_running}:${row.updated_at?.toISOString?.() || row.updated_at}`;
+          if (commandKey === lastCommand) return;
+          lastCommand = commandKey;
+
+          if (!row.desired_running) {
+            if (engine) await stopRuntime();
+            return;
+          }
+          if (engine?.isActive) return;
+
+          try {
+            if (!row.account_ciphertext || !row.config) {
+              throw new Error('Worker start request is missing encrypted account configuration.');
+            }
+            const creds = decryptWorkerValue<Account>(row.account_ciphertext);
+            const config = row.config as RuntimeConfig;
+            const shadow =
+              row.shadow_state && Object.keys(row.shadow_state).length
+                ? (row.shadow_state as ShadowState)
+                : null;
+            await startRuntime(creds, config, shadow);
+          } catch (error) {
+            const message = formatErrorDetail(error);
+            logs = [...logs.slice(-199), `[${new Date().toISOString()}] Startup failed: ${message}`];
+            console.error('[worker] startup failed:', message);
+            if (!isTransientDbError(error)) {
+              await c.query(
+                "UPDATE bot_runtime SET desired_running=false,status='error',logs=$1::jsonb,updated_at=NOW() WHERE id=1",
+                [JSON.stringify(logs)]
+              );
+            }
+          }
         }),
       1
     );
-
-    if (!row) {
-      pollBackoffMs = 2000;
-      return;
-    }
-
-    // updated_at also changes during routine snapshot/log persistence. It is
-    // not a command ID. Only a desired_running transition starts/stops runtime.
-    if (row.desired_running === lastDesiredRunning) {
-      pollBackoffMs = 2000;
-      return;
-    }
-    lastDesiredRunning = row.desired_running;
-
-    if (!row.desired_running) {
-      if (engine || socket || account) await stopRuntime();
-      pollBackoffMs = 2000;
-      return;
-    }
-
-    if (engine?.isActive) {
-      pollBackoffMs = 2000;
-      return;
-    }
-
-    try {
-      if (!row.account_ciphertext || !row.config) {
-        throw new Error('Worker start request is missing encrypted account configuration.');
-      }
-      const creds = decryptWorkerValue<Account>(row.account_ciphertext);
-      const config = row.config as RuntimeConfig;
-      const shadow =
-        row.shadow_state && Object.keys(row.shadow_state).length
-          ? (row.shadow_state as ShadowState)
-          : null;
-      await startRuntime(creds, config, shadow);
-    } catch (error) {
-      const message = formatErrorDetail(error);
-      logs = [...logs.slice(-199), `[${new Date().toISOString()}] Startup failed: ${message}`];
-      console.error('[worker] startup failed:', message);
-      if (!isTransientDbError(error)) {
-        await queryWithRetry(() =>
-          withClient((c) =>
-            c.query(
-              "UPDATE bot_runtime SET desired_running=false,status='error',logs=$1::jsonb,updated_at=NOW() WHERE id=1",
-              [JSON.stringify(logs)]
-            )
-          )
-        ).catch((dbError) =>
-          console.error('[worker] failed to persist startup error:', formatErrorDetail(dbError))
-        );
-        lastDesiredRunning = false;
-      }
-    }
     pollBackoffMs = 2000;
   } catch (e) {
     pollBackoffMs = Math.min(15_000, pollBackoffMs < 4000 ? 4000 : pollBackoffMs * 2);
