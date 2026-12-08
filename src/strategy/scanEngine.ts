@@ -417,8 +417,9 @@ export class ScanEngine implements BotEngine {
             if (usable.length > 0) {
                 this.phase = "collecting";
                 this.collectStart = t;
-            } else if (this.adaptive && fresh.length > 0) {
-                this.noteNoEvidence(t, fresh);
+            } else if (this.adaptive) {
+                if (fresh.length > 0) this.noteNoEvidence(t, fresh);
+                else this.noteWaitingForSignal(t);
             }
         }
         if (this.phase === "collecting" && t - this.collectStart >= this.deps.scan.collectSeconds * 1000) this.startQuoting(t);
@@ -471,6 +472,35 @@ export class ScanEngine implements BotEngine {
         return [...best.values()].sort((a, b) => (b.lower ?? 0) - (a.lower ?? 0)).slice(0, MAX_CANDIDATES);
     }
 
+    private qualifiedEvidenceCount(): number {
+        const s = this.deps.scan;
+        let count = 0;
+        for (const symbol of this.deps.symbols) {
+            if (this.excluded.has(symbol)) continue;
+            for (const id of ALL_STRATEGY_IDS) {
+                for (const side of ["CALL", "PUT"] as const) {
+                    const st = this.shadow.stats(keyOf(symbol, id, side), this.z);
+                    const live = this.shadow.liveStats(keyOf(symbol, id, side), this.z);
+                    const paperQualified = st.n >= Math.max(100, s.minShadowTrades) &&
+                        (st.winRatePct ?? 0) >= s.targetWinRatePct && st.lowerPct !== null && st.lowerPct > s.breakevenPct;
+                    const liveFailed = live.n >= 30 && ((live.lowerPct ?? 0) <= s.breakevenPct || live.netProfit === null || (live.netProfit ?? -1) <= 0);
+                    if (paperQualified && !liveFailed) count++;
+                }
+            }
+        }
+        return count;
+    }
+
+    private noteWaitingForSignal(t: number) {
+        if (t - this.lastEvidenceNote < EVIDENCE_NOTE_EVERY_MS) return;
+        this.lastEvidenceNote = t;
+        const qualified = this.qualifiedEvidenceCount();
+        this.decision = qualified > 0
+            ? `${qualified} strategy/market/direction combinations have qualified evidence. Waiting for a fresh matching market signal; no trade is placed from historical evidence alone.`
+            : "Collecting paper evidence. No strategy/market/direction combination has met the statistical qualification gates yet.";
+        this.deps.log(`🔎 [Adaptive] ${this.decision}`);
+    }
+
     private noteNoEvidence(t: number, fresh: [string, SignalInfo][]) {
         if (t - this.lastEvidenceNote < EVIDENCE_NOTE_EVERY_MS) return;
         this.lastEvidenceNote = t;
@@ -513,8 +543,13 @@ export class ScanEngine implements BotEngine {
             : fresh.slice(0, MAX_CANDIDATES).map(([, info]) => ({ info }));
 
         if (picks.length === 0) {
+            this.decision = this.adaptive
+                ? `Fresh signal expired or failed the evidence/live-settlement gate before quote collection. ${this.qualifiedEvidenceCount()} combinations currently have qualified historical evidence; waiting for a new matching signal.`
+                : "No fresh signal remained eligible when quote collection began.";
+            this.deps.log(`🔎 [Adaptive] ${this.decision}`);
             this.cooldownUntil = t + this.deps.settings.cooldownSeconds * 1000;
             this.finishCycle();
+            this.emit();
             return;
         }
 
@@ -589,8 +624,11 @@ export class ScanEngine implements BotEngine {
 
         const cands = [...q.cands.values()];
 
-        // Filter candidates against institutional house margin limits
-        const validCandidates = cands.filter(c => isHouseMarginAcceptable(c.call, c.put, this.deps.scan.maxMarginPct));
+        // Adaptive picker must see rejected candidates too, so it can explain whether
+        // quotes, margin, statistical edge, or expected value blocked execution.
+        const validCandidates = this.adaptive
+            ? cands
+            : cands.filter(c => isHouseMarginAcceptable(c.call, c.put, this.deps.scan.maxMarginPct));
 
         const pick = this.adaptive
             ? pickBestEdge(validCandidates, this.deps.scan.maxMarginPct, this.deps.scan.requireEvidence)
