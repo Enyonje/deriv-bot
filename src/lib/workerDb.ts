@@ -23,6 +23,18 @@ export interface WorkerRunConfig {
 export type CommandResult = { ok: true } | { ok: false; code: number; error: string };
 
 const MISSING_TABLE = "42P01";
+const CONNECTION_CODES = new Set(["08000", "08003", "08006", "57P01", "57P02", "57P03", "ECONNREFUSED", "ECONNRESET", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH"]);
+
+/** True when the web API cannot reach its configured PostgreSQL database. */
+export function isWorkerDatabaseUnavailable(err: unknown): boolean {
+    if (!err || typeof err !== "object") return false;
+    const value = err as { code?: string; message?: string };
+    if (value.code && CONNECTION_CODES.has(value.code)) return true;
+    const message = (value.message ?? "").toLowerCase();
+    return message.includes("timeout exceeded when trying to connect") ||
+        message.includes("connection terminated unexpectedly") ||
+        message.includes("connection refused") || message.includes("connection timeout");
+}
 
 export function workerConfigured(): boolean {
     const url = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
@@ -56,8 +68,9 @@ const NOT_INITIALISED: CommandResult = {
 
 /** Queues a start command. Refuses if the worker is offline or the single slot is taken. */
 export async function queueStart(account: WorkerAccount, config: WorkerRunConfig): Promise<CommandResult> {
-    const client = await getPool().connect();
+    let client: import("pg").PoolClient | null = null;
     try {
+        client = await getPool().connect();
         await client.query("BEGIN");
         await client.query("INSERT INTO bot_runtime(id) VALUES(1) ON CONFLICT(id) DO NOTHING");
         const { rows } = await client.query(
@@ -94,11 +107,11 @@ export async function queueStart(account: WorkerAccount, config: WorkerRunConfig
         await client.query("COMMIT");
         return { ok: true };
     } catch (err) {
-        await client.query("ROLLBACK").catch(() => undefined);
+        await client?.query("ROLLBACK").catch(() => undefined);
         if (isMissingTable(err)) return NOT_INITIALISED;
         throw err;
     } finally {
-        client.release();
+        client?.release();
     }
 }
 
