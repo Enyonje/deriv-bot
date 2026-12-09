@@ -33,6 +33,14 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
     // Feed every socket message to the engine.
     useEffect(() => addMessageListener((msg) => engineRef.current?.handleMessage(msg)), [addMessageListener]);
 
+    // Clean up local engine if component unmounts.
+    useEffect(() => {
+        return () => {
+            engineRef.current?.stop();
+            engineRef.current = null;
+        };
+    }, []);
+
     // In remote mode the Render background worker owns the Deriv socket and engine. The browser only observes state.
     useEffect(() => {
         if (!remoteMode) return;
@@ -42,18 +50,28 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
                 const response = await fetch("/api/worker", { cache: "no-store" });
                 const data = await response.json();
                 if (!response.ok) throw new Error(data.error || "Could not read background worker status.");
-                if (active && data.snapshot && typeof data.snapshot === "object") setSnapshot(data.snapshot as BotSnapshot);
-                if (active && data.workerOnline === false) setRemoteError("The Render background worker is offline. Check its deployment and confirm it uses the same Neon database as Vercel.");
-                else if (active && data.status === "error") setRemoteError(data.logs?.slice(-1)[0] || "The Render worker could not start the session.");
-                else if (active && data.status === "interrupted") setRemoteError("The worker restarted and halted safely. Review open contracts in Deriv before starting again.");
-                else if (active) setRemoteError(null);
+                if (active && data.snapshot && typeof data.snapshot === "object") {
+                    setSnapshot(data.snapshot as BotSnapshot);
+                }
+                if (active && data.workerOnline === false) {
+                    setRemoteError("The Render background worker is offline. Check its deployment and confirm it uses the same Neon database as Vercel.");
+                } else if (active && data.status === "error") {
+                    setRemoteError(data.logs?.slice(-1)[0] || "The Render worker could not start the session.");
+                } else if (active && data.status === "interrupted") {
+                    setRemoteError("The worker restarted and halted safely. Review open contracts in Deriv before starting again.");
+                } else if (active) {
+                    setRemoteError(null);
+                }
             } catch (error) {
                 if (active) setRemoteError(error instanceof Error ? error.message : "Worker status unavailable.");
             }
         };
         void refresh();
         const timer = setInterval(() => void refresh(), 2500);
-        return () => { active = false; clearInterval(timer); };
+        return () => {
+            active = false;
+            clearInterval(timer);
+        };
     }, [remoteMode]);
 
     // Tell the engine about connection drops and recoveries.
@@ -81,12 +99,13 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
             if (!auto) errors.push("Enable the adaptive multi-market scanner. Legacy EMA/RSI auto-trading is disabled.");
             if (auto && (!auto.scan.adaptive || !auto.scan.requireEvidence)) errors.push("Adaptive statistical evidence gates must remain enabled.");
             if (auto && auto.symbols.length === 0) errors.push("No tradable markets were found in that category.");
-            if (status !== "connected") errors.push("Connect to Deriv WebSocket before starting the bot.");
+            if (!remoteMode && status !== "connected") errors.push("Connect to Deriv WebSocket before starting the bot.");
             if (errors.length) return errors;
 
             if (!currency) return ["Waiting for the account currency from Deriv. Try again in a moment."];
 
             if (remoteMode) {
+                if (status !== "connected") return ["Connect to Deriv first."];
                 try {
                     setRemoteError(null);
                     const response = await fetch("/api/worker", {
@@ -148,18 +167,54 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
         [status, currency, symbol, send, log, remoteMode],
     );
 
-    const stop = useCallback(() => {
+    const stop = useCallback(async () => {
         if (remoteMode) {
-            void fetch("/api/worker", { method: "DELETE" })
-                .then(async (response) => {
-                    const data = await response.json().catch(() => ({}));
-                    if (!response.ok) setRemoteError(data.error || "Could not stop the remote worker.");
-                })
-                .catch((error) => setRemoteError(error instanceof Error ? error.message : "Worker unavailable."));
+            // Optimistically update UI immediately so Stop never appears frozen
+            setSnapshot((current) => ({
+                ...current,
+                phase: EMPTY_SNAPSHOT.phase,
+                haltReason: "Stopped by user.",
+                decision: "Stopping background worker...",
+            }));
+
+            try {
+                const response = await fetch("/api/worker", { method: "DELETE" });
+                const data = await response.json().catch(() => ({}));
+                if (!response.ok) {
+                    setRemoteError(data.error || "Could not stop the remote worker.");
+                } else {
+                    setRemoteError(null);
+                    setSnapshot((current) => ({
+                        ...current,
+                        phase: EMPTY_SNAPSHOT.phase,
+                        haltReason: "Stopped by user.",
+                        decision: "Background worker stopped.",
+                    }));
+                }
+            } catch (error) {
+                setRemoteError(error instanceof Error ? error.message : "Worker unavailable.");
+            }
             return;
         }
-        engineRef.current?.stop();
-    }, [remoteMode]);
+
+        // Local mode: stop the engine, clear the ref so Start works again, and force UI snapshot to idle
+        const engine = engineRef.current;
+        if (engine) {
+            try {
+                engine.stop();
+            } finally {
+                engineRef.current = null;
+            }
+        }
+
+        setSnapshot((current) => ({
+            ...current,
+            phase: EMPTY_SNAPSHOT.phase,
+            haltReason: "Stopped by user.",
+            decision: "Bot stopped.",
+        }));
+        log("Bot stopped by user.");
+    }, [remoteMode, log]);
 
     return { snapshot, start, stop, resetEvidence, remoteError };
 }
