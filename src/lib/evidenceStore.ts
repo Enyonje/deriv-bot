@@ -35,7 +35,7 @@ export function loadEvidence(key: string): ShadowState | null {
         const raw = window.localStorage.getItem(key);
         if (!raw) return null;
         const parsed = JSON.parse(raw);
-        return (parsed?.version === 1 || parsed?.version === 2) && parsed.results && typeof parsed.results === "object" ? (parsed as ShadowState) : null;
+        return parsed?.version === 1 && parsed.results && typeof parsed.results === "object" ? (parsed as ShadowState) : null;
     } catch {
         return null; // storage unavailable or corrupt: start fresh
     }

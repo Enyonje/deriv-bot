@@ -1,9 +1,13 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useActiveSymbols } from "../hooks/useActiveSymbols";
 import type { useDerivWebSocket } from "../hooks/useDerivWebSocket";
 import { useTradingBot, type AutoMode } from "../hooks/useTradingBot";
+import { useBacktest } from "../hooks/useBacktest";
+import { useBackgroundMode } from "../hooks/useBackgroundMode";
+import type { Profile, UnifiedVerdict } from "../agents/unified-analyst";
+import AnalystCard from "./AnalystCard";
 import type { Phase } from "../strategy/engine";
 import { clearEvidence, evidenceKey } from "../lib/evidenceStore";
 import { breakevenWinRatePct, wilsonLowerPct } from "../strategy/scanner";
@@ -79,17 +83,7 @@ const ADAPTIVE_FIELDS: Field<ScanNumberKey>[] = [
     { key: "breakevenPct", label: "Assumed break-even (%)", step: "0.1" },
 ];
 
-type PhaseDisplay = {
-    label: string;
-    className: string;
-};
-
-const FALLBACK_PHASE: PhaseDisplay = {
-    label: "Stopped",
-    className: "bg-slate-200 text-slate-700",
-};
-
-const PHASE: Record<Phase, PhaseDisplay> = {
+const PHASE: Record<Phase, { label: string; className: string }> = {
     stopped: { label: "Stopped", className: "bg-slate-200 text-slate-700" },
     warming_up: { label: "Warming up", className: "bg-amber-100 text-amber-800" },
     idle: { label: "Watching for signals", className: "bg-emerald-100 text-emerald-800" },
@@ -102,25 +96,13 @@ const PHASE: Record<Phase, PhaseDisplay> = {
     halted: { label: "Halted", className: "bg-red-100 text-red-800" },
 };
 
-function getPhaseDisplay(phase: unknown): PhaseDisplay {
-    if (typeof phase === "string" && Object.hasOwn(PHASE, phase)) {
-        return PHASE[phase as Phase];
-    }
-    return FALLBACK_PHASE;
-}
-
 const inputClass =
     "w-full p-2 rounded-lg border border-slate-300 text-slate-900 text-sm disabled:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500";
 
-const toStrings = <T extends object>(o: T): Record<keyof T, string> =>
+const toStrings = <T extends object>(o: T) =>
     Object.fromEntries(
         Object.entries(o).map(([k, v]) => [k, String(v)])
     ) as Record<keyof T, string>;
-
-const parseNum = (raw: string | undefined): number => {
-    if (raw === undefined || raw.trim() === "") return Number.NaN;
-    return Number(raw);
-};
 
 export default function BotPanel({
     ws,
@@ -128,23 +110,32 @@ export default function BotPanel({
     symbol,
     blocked = false,
     onRunningChange,
+    verdict,
+    profile,
+    onProfileChange,
 }: {
     ws: Ws;
     accountType: "demo" | "real";
     symbol: string;
     blocked?: boolean;
     onRunningChange?: (running: boolean) => void;
+    verdict: UnifiedVerdict;
+    profile: Profile;
+    onProfileChange: (p: Profile) => void;
 }) {
     const currency = ws.balance?.currency || null;
 
-    const { snapshot, start, stop, remoteError } = useTradingBot({
+    const { snapshot, start, stop } = useTradingBot({
         status: ws.status,
         currency,
         symbol,
         send: ws.send,
         addMessageListener: ws.addMessageListener,
         log: ws.log,
+        profile,
     });
+
+    const backtester = useBacktest({ status: ws.status, send: ws.send, addMessageListener: ws.addMessageListener });
 
     const markets = useActiveSymbols({
         status: ws.status,
@@ -153,29 +144,20 @@ export default function BotPanel({
         addMessageListener: ws.addMessageListener,
     });
 
-    const [values, setValues] = useState<Record<keyof BotSettings, string>>(() =>
-        toStrings(DEFAULT_SETTINGS)
-    );
-    const [scanValues, setScanValues] = useState<Record<keyof ScanSettings, string>>(() =>
-        toStrings(DEFAULT_SCAN_SETTINGS)
-    );
-    const [auto, setAuto] = useState<boolean>(false);
+    const [values, setValues] = useState(() => toStrings(DEFAULT_SETTINGS));
+
+    // Boolean settings must remain booleans, not strings or numbers.
+    const [scanValues, setScanValues] = useState(() => toStrings(DEFAULT_SCAN_SETTINGS));
+    const [auto, setAuto] = useState(false);
     const [unit, setUnit] = useState<DurationUnit>(DEFAULT_SCAN_SETTINGS.durationUnit);
-    const [adaptiveOn, setAdaptiveOn] = useState<boolean>(DEFAULT_SCAN_SETTINGS.adaptive);
-    const [requireEvidence, setRequireEvidence] = useState<boolean>(
-        DEFAULT_SCAN_SETTINGS.requireEvidence
-    );
-    const [dynamicStaking, setDynamicStaking] = useState<boolean>(
-        DEFAULT_SETTINGS.useDynamicStaking
-    );
-    const [realConfirmed, setRealConfirmed] = useState<boolean>(false);
+    const [adaptiveOn, setAdaptiveOn] = useState(DEFAULT_SCAN_SETTINGS.adaptive);
+    const [evidenceRequired, setEvidenceRequired] = useState(DEFAULT_SCAN_SETTINGS.requireEvidence);
+
     const [notice, setNotice] = useState<string | null>(null);
     const [universe, setUniverse] = useState<string | null>(null);
     const [errors, setErrors] = useState<string[]>([]);
 
-    const universeGroups = (Array.isArray(markets.groups) ? markets.groups : []).filter(
-        (g) => g.market !== "current"
-    );
+    const universeGroups = markets.groups.filter((g) => g.market !== "current");
 
     const universeKey =
         universe ??
@@ -183,67 +165,71 @@ export default function BotPanel({
         universeGroups[0]?.market ??
         "";
 
-    const phase = snapshot?.phase ?? "stopped";
-    const phaseMeta = getPhaseDisplay(phase);
-    const stats = snapshot?.stats ?? {
-        pnl: 0,
-        trades: 0,
-        wins: 0,
-        losses: 0,
-        winRate: null,
-        consecutiveLosses: 0,
-    };
-    const indicators = snapshot?.indicators ?? {
-        fast: null,
-        slow: null,
-        rsi: null,
-    };
-    const trades = snapshot?.trades;
-    const haltReason = snapshot?.haltReason ?? null;
-    const rows = snapshot?.markets;
-    const decision = snapshot?.decision ?? null;
-    const strategies = snapshot?.strategies;
-    const evidenceNote = snapshot?.evidenceNote ?? null;
+    const {
+        phase,
+        stats,
+        indicators,
+        trades,
+        haltReason,
+        markets: rows,
+        decision,
+        strategies,
+        evidenceNote,
+    } = snapshot;
 
     const running = phase !== "stopped" && phase !== "halted";
     const stopping = running && phase === "open";
-    const realAllowed = accountType !== "real" || realConfirmed;
-    const canStart = ws.status === "connected" && !!currency && !running && !blocked && realAllowed;
+
+    const canStart =
+        ws.status === "connected" &&
+        !!currency &&
+        !running &&
+        !blocked;
 
     useEffect(() => {
         onRunningChange?.(running);
     }, [running, onRunningChange]);
 
+    // Background operation: wake-lock, tab title, alerts while the tab is hidden.
+    const background = useBackgroundMode(
+        running,
+        `${stats.wins}W/${stats.losses}L ${PHASE[phase].label}`,
+    );
+    const settled = trades.filter((t) => t.result === "won" || t.result === "lost");
+    const settledCount = settled.length;
+    const lastSettled = useRef(settledCount);
+    useEffect(() => {
+        if (settledCount > lastSettled.current) {
+            const t = settled[settled.length - 1];
+            background.notify("Trade settled", `${t.side} on ${t.symbol}: ${t.result} ${Math.abs(t.profit ?? 0).toFixed(2)}`);
+        }
+        lastSettled.current = settledCount;
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [settledCount]);
+    useEffect(() => {
+        if (haltReason) background.notify("Bot halted", haltReason);
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [haltReason]);
+
+    // Parse numeric settings and preserve boolean settings.
     const parseSettings = (): BotSettings => ({
-        stake: parseNum(values.stake),
-        minStake:
-            typeof values.minStake === "string"
-                ? parseNum(values.minStake)
-                : DEFAULT_SETTINGS.minStake,
-        maxStake:
-            typeof values.maxStake === "string"
-                ? parseNum(values.maxStake)
-                : DEFAULT_SETTINGS.maxStake,
-        durationTicks: parseNum(values.durationTicks),
-        maxSlippagePct: parseNum(values.maxSlippagePct),
-        fastPeriod: parseNum(values.fastPeriod),
-        slowPeriod: parseNum(values.slowPeriod),
-        rsiPeriod: parseNum(values.rsiPeriod),
-        rsiOverbought: parseNum(values.rsiOverbought),
-        rsiOversold: parseNum(values.rsiOversold),
-        maxSessionLoss: parseNum(values.maxSessionLoss),
-        sessionTakeProfit: parseNum(values.sessionTakeProfit),
-        maxConsecutiveLosses: parseNum(values.maxConsecutiveLosses),
-        maxTrades: parseNum(values.maxTrades),
-        cooldownSeconds: parseNum(values.cooldownSeconds),
-        useDynamicStaking: dynamicStaking,
-    });
+        ...Object.fromEntries(
+            Object.entries(values).map(([key, value]) => [
+                key,
+                value.trim() === "" ? Number.NaN : Number(value),
+            ])
+        ),
+
+        useDynamicStaking: false,
+    }) as BotSettings;
 
     const parseScan = (): ScanSettings => {
         const nums = Object.fromEntries(
             [...SCAN_FIELDS, ...ADAPTIVE_FIELDS].map((field) => [
                 field.key,
-                parseNum(scanValues[field.key]),
+                scanValues[field.key].trim() === ""
+                    ? Number.NaN
+                    : Number(scanValues[field.key]),
             ])
         ) as Record<ScanNumberKey, number>;
 
@@ -252,145 +238,138 @@ export default function BotPanel({
             universeMarket: universeKey,
             durationUnit: unit,
             adaptive: adaptiveOn,
-            requireEvidence: adaptiveOn ? requireEvidence : false,
+            requireEvidence: accountType === "real" ? true : evidenceRequired,
         };
     };
 
-    async function handleStart() {
+    function handleStart() {
         setNotice(null);
         setErrors([]);
 
-        if (accountType === "real" && !realConfirmed) {
-            setErrors([
-                "Confirm real-account risk acknowledgment before starting trades on a real account.",
-            ]);
-            return;
-        }
-
         const parsed = parseSettings();
+
         let mode: AutoMode | undefined;
 
         if (auto) {
             const scan = parseScan();
-            const group = universeGroups.find((g) => g.market === universeKey);
-            const maxSymbols = Number.isFinite(scan.maxSymbols) ? Math.max(0, scan.maxSymbols) : 0;
-            const symbols = (group?.items ?? []).slice(0, maxSymbols).map((s) => s.symbol);
 
-            if (symbols.length === 0) {
-                setErrors([
-                    "No markets available for multi-market selection. Wait for active symbols to load or uncheck multi-market auto-select.",
-                ]);
-                return;
-            }
+            const group = universeGroups.find(
+                (g) => g.market === universeKey
+            );
 
-            mode = { scan, symbols };
-        } else if (!symbol) {
-            setErrors(["Select a single market symbol or enable multi-market auto-select."]);
-            return;
+            const symbols = (group?.items ?? [])
+                .slice(
+                    0,
+                    Number.isFinite(scan.maxSymbols) ? scan.maxSymbols : 0
+                )
+                .map((s) => s.symbol);
+
+            mode = {
+                scan,
+                symbols,
+            };
         }
 
-        const nextErrors = await start(parsed, mode);
-        setErrors(Array.isArray(nextErrors) ? nextErrors : []);
+        setErrors(start(parsed, mode));
     }
 
     function handleResetEvidence() {
         if (!auto) {
-            setNotice("Enable multi-market auto-select before resetting scanning evidence.");
+            setNotice("Enable auto-select before resetting scanning evidence.");
             return;
         }
 
         const settings = parseSettings();
         const scan = parseScan();
+
         clearEvidence(evidenceKey(settings, scan));
+
         setNotice("Saved paper-trading evidence for these settings was cleared.");
     }
 
     const money = (n: number) =>
         `${n >= 0 ? "+" : ""}${n.toFixed(2)}${currency ? ` ${currency}` : ""}`;
 
-    const num = (n: number | null | undefined, d = 3) =>
-        n === null || n === undefined || !Number.isFinite(n) ? "—" : n.toFixed(d);
+    const num = (n: number | null, d = 3) =>
+        n === null ? "—" : n.toFixed(d);
 
-    const pct = (n: number | null | undefined) =>
-        n === null || n === undefined || !Number.isFinite(n) ? "—" : `${n.toFixed(1)}%`;
+    const pct = (n: number | null) =>
+        n === null ? "—" : `${n.toFixed(1)}%`;
 
-    const safeTrades = Array.isArray(trades) ? trades : [];
-    const breakeven = breakevenWinRatePct(safeTrades);
+    const breakeven = breakevenWinRatePct(trades);
     const targetPct = auto ? Number(scanValues.targetWinRatePct) : null;
-    const safeRows = Array.isArray(rows) ? rows : null;
-    const safeStrategies = Array.isArray(strategies) ? strategies : [];
-    const neededTrades = Number(scanValues.minShadowTrades) || DEFAULT_SCAN_SETTINGS.minShadowTrades;
 
     return (
-        <div className="w-full max-w-3xl bg-white p-6 rounded-2xl shadow-lg border border-slate-200 text-slate-900">
+        <div className="w-full max-w-4xl bg-white p-6 rounded-2xl shadow-lg border border-slate-200">
+
             <div className="flex items-center justify-between mb-2">
-                <h2 className="text-xl font-bold text-slate-800">Strategy</h2>
-                <span className={`rounded-full px-3 py-1 text-xs font-semibold ${phaseMeta.className}`}>
-                    {phaseMeta.label}
+                <h2 className="text-xl font-bold text-slate-800">
+                    Analyst &amp; Strategy
+                </h2>
+
+                <span className={`rounded-full px-3 py-1 text-xs font-semibold ${PHASE[phase].className}`}>
+                    {PHASE[phase].label}
                 </span>
             </div>
 
             <p className="text-xs text-slate-500 mb-4">
-                Automated execution and risk controls. Validate every strategy with out-of-sample testing;
-                target win rates are benchmarks, not guarantees.
+                Demonstrates automated execution and risk controls.
+                Markets are random or highly efficient, so no setting can
+                promise a win rate. Results here say nothing about future profitability.
             </p>
 
+            <AnalystCard
+                verdict={verdict}
+                profile={profile}
+                onProfileChange={onProfileChange}
+                backtest={backtester.result}
+                backtestRunning={backtester.running}
+                backtestError={backtester.error}
+                onBacktest={() => backtester.run(symbol, profile, Math.max(1, Number(values.durationTicks) || 5))}
+                background={{ wakeLock: background.wakeLock, alerts: background.alerts, enableAlerts: background.enableAlerts, running }}
+            />
+
             {haltReason && (
-                <p
-                    role="alert"
-                    className="mb-4 rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700"
-                >
+                <p role="alert" className="mb-4 rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
                     Bot halted: {haltReason}
                 </p>
             )}
 
-            {accountType === "real" && (
-                <div className="mb-4 rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-900">
-                    <label className="flex items-start gap-2">
-                        <input
-                            type="checkbox"
-                            checked={realConfirmed}
-                            disabled={running}
-                            onChange={(e) => setRealConfirmed(e.target.checked)}
-                            className="mt-1"
-                        />
-                        <span>
-                            <strong>Real account active:</strong> I understand real funds will be staked and have
-                            tested my settings and risk limits on demo first.
-                        </span>
-                    </label>
-                </div>
-            )}
-
             <div className="space-y-4">
+
                 <fieldset disabled={running} className="rounded-lg border border-slate-200 p-3">
-                    <legend className="px-1 text-xs font-semibold text-slate-600">Market selection</legend>
+
+                    <legend className="px-1 text-xs font-semibold text-slate-600">
+                        Market selection
+                    </legend>
 
                     <label className="flex items-start gap-2 text-sm text-slate-800">
+
                         <input
                             type="checkbox"
                             checked={auto}
                             onChange={(e) => setAuto(e.target.checked)}
                             className="mt-1"
                         />
+
                         <span>
-                            Multi-market auto-select
+                            Multi-market auto-select: scan several markets and choose a candidate automatically. The bot itself places trades automatically after you press Start bot.
+
                             <span className="block text-xs text-slate-500">
-                                When unchecked, the bot trades only the selected market ({symbol || "none"}) using
-                                tick contracts. When checked, it scans and compares markets in the chosen group.
+                                It compares Deriv's price on each market. It cannot predict which way a market will move.
                             </span>
                         </span>
+
                     </label>
 
                     {auto && (
                         <div className="mt-3 grid grid-cols-2 sm:grid-cols-3 gap-3">
+
                             <div>
-                                <label
-                                    htmlFor="scan-universe"
-                                    className="block text-xs font-medium text-slate-700 mb-1"
-                                >
+                                <label htmlFor="scan-universe" className="block text-xs font-medium text-slate-700 mb-1">
                                     Market category
                                 </label>
+
                                 <select
                                     id="scan-universe"
                                     value={universeKey}
@@ -400,6 +379,7 @@ export default function BotPanel({
                                     {universeGroups.length === 0 && (
                                         <option value="">Connect to load markets</option>
                                     )}
+
                                     {universeGroups.map((g) => (
                                         <option key={g.market} value={g.market}>
                                             {g.label}
@@ -409,12 +389,10 @@ export default function BotPanel({
                             </div>
 
                             <div>
-                                <label
-                                    htmlFor="scan-unit"
-                                    className="block text-xs font-medium text-slate-700 mb-1"
-                                >
+                                <label htmlFor="scan-unit" className="block text-xs font-medium text-slate-700 mb-1">
                                     Duration unit
                                 </label>
+
                                 <select
                                     id="scan-unit"
                                     value={unit}
@@ -429,12 +407,10 @@ export default function BotPanel({
 
                             {SCAN_FIELDS.map((f) => (
                                 <div key={f.key}>
-                                    <label
-                                        htmlFor={`scan-${f.key}`}
-                                        className="block text-xs font-medium text-slate-700 mb-1"
-                                    >
+                                    <label htmlFor={`scan-${f.key}`} className="block text-xs font-medium text-slate-700 mb-1">
                                         {f.label}
                                     </label>
+
                                     <input
                                         id={`scan-${f.key}`}
                                         type="number"
@@ -451,57 +427,68 @@ export default function BotPanel({
                                     />
                                 </div>
                             ))}
+
                         </div>
                     )}
 
                     {auto && (
                         <div className="mt-4 border-t border-slate-200 pt-3">
+
                             <label className="flex items-start gap-2 text-sm text-slate-800">
+
                                 <input
                                     type="checkbox"
                                     checked={adaptiveOn}
                                     onChange={(e) => setAdaptiveOn(e.target.checked)}
                                     className="mt-1"
                                 />
+
                                 <span>
-                                    Adaptive strategy selection
+                                    Adaptive: run several strategies on every market as paper trades, and only trade one that has proven itself.
+
                                     <span className="block text-xs text-slate-500">
-                                        Evaluates candidate strategies in paper mode across watched markets before
-                                        routing live orders.
+                                        EMA crossover, RSI reversion, Bollinger reversion and range breakout are all tested at once.
+                                        Paper trades cost nothing and are saved in this browser.
                                     </span>
                                 </span>
+
                             </label>
 
                             {adaptiveOn && (
                                 <>
+
                                     <label className="mt-3 flex items-start gap-2 text-sm text-slate-800">
+
                                         <input
                                             type="checkbox"
-                                            checked={requireEvidence}
-                                            onChange={(e) => setRequireEvidence(e.target.checked)}
+                                            checked={accountType === "real" ? true : evidenceRequired}
+                                            disabled={accountType === "real"}
+                                            onChange={(e) => setEvidenceRequired(e.target.checked)}
                                             className="mt-1"
                                         />
+
                                         <span>
-                                            Require statistical evidence before live trading
+                                            Require statistical evidence before trading
+                                            {accountType === "real" ? " (always on for real accounts)" : ""}.
+
                                             <span className="block text-xs text-slate-500">
-                                                Waits for at least {neededTrades} paper outcomes per candidate and
-                                                checks target and break-even thresholds before trading. Uncheck to
-                                                allow earlier live execution during testing.
+                                                Untick on a demo account to let the bot trade the best-ranked strategy once it has enough paper trades, even without proof.
                                             </span>
                                         </span>
+
                                     </label>
 
                                     <div className="mt-3 grid grid-cols-2 sm:grid-cols-4 gap-3">
+
                                         {ADAPTIVE_FIELDS.map((f) => (
                                             <div key={f.key}>
-                                                <label
-                                                    htmlFor={`adaptive-${f.key}`}
-                                                    className="block text-xs font-medium text-slate-700 mb-1"
-                                                >
+
+                                                <label htmlFor={`scan-${f.key}`} className="block text-xs font-medium text-slate-700 mb-1">
                                                     {f.label}
                                                 </label>
+
                                                 <input
-                                                    id={`adaptive-${f.key}`}
+                                                    id={`scan-${f.key}`}
                                                     type="number"
                                                     inputMode="decimal"
                                                     step={f.step}
@@ -514,8 +501,10 @@ export default function BotPanel({
                                                     }
                                                     className={inputClass}
                                                 />
+
                                             </div>
                                         ))}
+
                                     </div>
 
                                     <button
@@ -525,40 +514,46 @@ export default function BotPanel({
                                     >
                                         Reset saved evidence for these settings
                                     </button>
+
                                 </>
                             )}
+
                         </div>
                     )}
+
                 </fieldset>
 
                 {GROUPS.map((g) => (
+
                     <fieldset
                         key={g.title}
                         disabled={running}
                         className="rounded-lg border border-slate-200 p-3"
                     >
-                        <legend className="px-1 text-xs font-semibold text-slate-600">{g.title}</legend>
+
+                        <legend className="px-1 text-xs font-semibold text-slate-600">
+                            {g.title}
+                        </legend>
 
                         {g.title === "Trade & Execution" && (
-                            <label className="mb-3 flex items-center gap-2 rounded-lg bg-slate-50 p-2.5 text-xs text-slate-700">
-                                <input
-                                    type="checkbox"
-                                    checked={dynamicStaking}
-                                    onChange={(e) => setDynamicStaking(e.target.checked)}
-                                />
-                                <span>Use dynamic stake sizing (bounded by min/max stake and risk limits)</span>
-                            </label>
+                            <p className="mb-3 rounded-lg bg-amber-50 p-3 text-xs text-amber-800">
+                                Fixed stake sizing is active. Dynamic Kelly sizing remains disabled until a payout-adjusted model is independently validated.
+                            </p>
                         )}
 
                         <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
+
                             {g.fields.map((f) => (
+
                                 <div key={f.key}>
+
                                     <label
                                         htmlFor={`bot-${f.key}`}
                                         className="block text-xs font-medium text-slate-700 mb-1"
                                     >
                                         {f.label}
                                     </label>
+
                                     <input
                                         id={`bot-${f.key}`}
                                         type="number"
@@ -573,18 +568,19 @@ export default function BotPanel({
                                         }
                                         className={inputClass}
                                     />
+
                                 </div>
+
                             ))}
+
                         </div>
+
                     </fieldset>
+
                 ))}
+
             </div>
 
-            {remoteError && (
-                <div className="mt-4 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">
-                    Remote worker: {remoteError}
-                </div>
-            )}
 
             {notice && (
                 <p role="status" className="mt-4 text-xs text-slate-600">
@@ -593,17 +589,19 @@ export default function BotPanel({
             )}
 
             {errors.length > 0 && (
-                <ul
-                    role="alert"
-                    className="mt-4 list-disc pl-5 rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700"
-                >
+
+                <ul role="alert" className="mt-4 list-disc pl-5 rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
+
                     {errors.map((e) => (
                         <li key={e}>{e}</li>
                     ))}
+
                 </ul>
+
             )}
 
             <div className="mt-4 flex gap-3">
+
                 <button
                     type="button"
                     onClick={handleStart}
@@ -614,9 +612,7 @@ export default function BotPanel({
                         ? "Connect to Deriv first"
                         : blocked
                             ? "Trading not authorized"
-                            : !realAllowed
-                                ? "Confirm real account risk"
-                                : "Start bot"}
+                            : "Start bot"}
                 </button>
 
                 <button
@@ -627,22 +623,21 @@ export default function BotPanel({
                 >
                     {stopping ? "Stop after trade" : "Stop"}
                 </button>
+
             </div>
 
             <p className="mt-2 text-xs text-slate-500">
-                {process.env.NEXT_PUBLIC_REMOTE_TRADING === "true"
-                    ? "Remote mode: the worker manages the Deriv session, so this browser may close after the worker reports Running. A process restart fails closed and requires a manual restart."
-                    : "Local mode: the bot runs in this browser tab. Keep it open while trading."}{" "}
-                An already-placed contract settles on Deriv.
+                The bot runs in this browser tab. Keep it open while trading.
+                A trade already placed always settles on Deriv.
+                Single-market mode uses tick contracts, which some markets don't offer;
+                it halts after repeated rejections.
             </p>
 
             <dl className="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
+
                 <div className="rounded-lg bg-slate-50 p-3">
                     <dt className="text-xs text-slate-500">Session P&amp;L</dt>
-                    <dd
-                        className={`font-semibold tabular-nums ${stats.pnl < 0 ? "text-red-600" : "text-slate-900"
-                            }`}
-                    >
+                    <dd className={`font-semibold tabular-nums ${stats.pnl < 0 ? "text-red-600" : "text-slate-900"}`}>
                         {money(stats.pnl)}
                     </dd>
                 </div>
@@ -657,43 +652,65 @@ export default function BotPanel({
                 <div className="rounded-lg bg-slate-50 p-3">
                     <dt className="text-xs text-slate-500">Win rate</dt>
                     <dd className="font-semibold tabular-nums text-slate-900">
-                        {stats.winRate === null ? "—" : `${(stats.winRate * 100).toFixed(0)}%`}
+                        {stats.winRate === null
+                            ? "—"
+                            : `${(stats.winRate * 100).toFixed(0)}%`}
                     </dd>
                 </div>
 
                 <div className="rounded-lg bg-slate-50 p-3">
                     <dt className="text-xs text-slate-500">Loss streak</dt>
-                    <dd className="font-semibold tabular-nums text-slate-900">{stats.consecutiveLosses}</dd>
+                    <dd className="font-semibold tabular-nums text-slate-900">
+                        {stats.consecutiveLosses}
+                    </dd>
                 </div>
+
             </dl>
 
             {stats.trades > 0 && (
+
                 <div className="mt-3 rounded-lg border border-slate-200 p-3 text-sm text-slate-700">
+
                     <p>
                         Break-even win rate: <strong>{pct(breakeven)}</strong>
+
                         {targetPct !== null && Number.isFinite(targetPct) && (
                             <>
                                 {" · "}Your target: <strong>{targetPct}%</strong>
                             </>
                         )}
+
                         {" · "}Cautious estimate of true win rate:{" "}
                         <strong>{pct(wilsonLowerPct(stats.wins, stats.trades))}</strong>
                     </p>
+
                     <p className="mt-1 text-xs text-slate-500">
-                        A win rate only makes money when it stays above break-even. Small samples are unreliable:
-                        the cautious estimate is a 95% lower bound.
+                        A win rate only makes money when it stays above break-even.
+                        Small samples are unreliable: the cautious estimate is a 95% lower bound.
                     </p>
+
                 </div>
+
             )}
 
-            {safeRows && safeRows.length > 0 && (
-                <section className="mt-6">
-                    <h3 className="text-sm font-semibold text-slate-700 mb-2">Markets being watched</h3>
+            {rows && rows.length > 0 && (
 
-                    {decision && <p className="mb-2 text-xs text-slate-600">Last decision: {decision}</p>}
+                <section className="mt-6">
+
+                    <h3 className="text-sm font-semibold text-slate-700 mb-2">
+                        Markets being watched
+                    </h3>
+
+                    {decision && (
+                        <p className="mb-2 text-xs text-slate-600">
+                            Last decision: {decision}
+                        </p>
+                    )}
 
                     <div className="overflow-x-auto">
+
                         <table className="w-full text-sm text-left">
+
                             <thead className="text-xs text-slate-500">
                                 <tr>
                                     <th className="py-1 pr-3">Market</th>
@@ -703,102 +720,145 @@ export default function BotPanel({
                                     <th className="py-1">Status</th>
                                 </tr>
                             </thead>
+
                             <tbody>
-                                {safeRows.map((r) => (
+
+                                {rows.map((r) => (
+
                                     <tr key={r.symbol} className="border-t border-slate-100 text-slate-800">
-                                        <td className="py-1 pr-3">{markets.nameOf(r.symbol)}</td>
-                                        <td className="py-1 pr-3 tabular-nums">{r.lastPrice ?? "—"}</td>
+
                                         <td className="py-1 pr-3">
-                                            {r.signal === "CALL" ? "Higher" : r.signal === "PUT" ? "Lower" : "—"}
+                                            {markets.nameOf(r.symbol)}
                                         </td>
+
+                                        <td className="py-1 pr-3 tabular-nums">
+                                            {r.lastPrice ?? "—"}
+                                        </td>
+
+                                        <td className="py-1 pr-3">
+                                            {r.signal === "CALL"
+                                                ? "Higher"
+                                                : r.signal === "PUT"
+                                                    ? "Lower"
+                                                    : "—"}
+                                        </td>
+
                                         <td className="py-1 pr-3 tabular-nums">
                                             {r.trades} ({r.wins})
                                         </td>
+
                                         <td className="py-1 text-xs text-slate-500">
-                                            {r.excluded ? `Dropped: ${r.excluded}` : "Watching"}
+                                            {r.excluded
+                                                ? `Dropped: ${r.excluded}`
+                                                : "Watching"}
                                         </td>
+
                                     </tr>
+
                                 ))}
+
                             </tbody>
+
                         </table>
+
                     </div>
+
                 </section>
+
             )}
 
-            {safeStrategies.length > 0 && (
+            {strategies && strategies.length > 0 && (
+
                 <section className="mt-6">
+
                     <h3 className="text-sm font-semibold text-slate-700 mb-1">
-                        Adaptive learning &amp; strategy performance
+                        Strategy paper results
                     </h3>
 
                     {evidenceNote && (
                         <p className="mb-2 text-xs text-slate-600">
-                            {evidenceNote} Verified live settlements are tracked separately and included in the
-                            strategy evidence; each completed trade is saved immediately.
+                            {evidenceNote}
                         </p>
                     )}
 
                     <div className="overflow-x-auto">
+
                         <table className="w-full text-sm text-left">
+
                             <thead className="text-xs text-slate-500">
                                 <tr>
                                     <th className="py-1 pr-3">Market</th>
                                     <th className="py-1 pr-3">Strategy</th>
-                                    <th className="py-1 pr-3">Evidence</th>
-                                    <th className="py-1 pr-3">Settled trades</th>
-                                    <th className="py-1 pr-3">Settled wins</th>
+                                    <th className="py-1 pr-3">Paper trades</th>
                                     <th className="py-1 pr-3">Win rate</th>
                                     <th className="py-1 pr-3">Cautious</th>
                                     <th className="py-1">Status</th>
                                 </tr>
                             </thead>
+
                             <tbody>
-                                {safeStrategies.map((r) => (
+
+                                {strategies.map((r) => (
+
                                     <tr
-                                        key={`${r.symbol}|${r.strategyId}|${r.side ?? "both"}`}
+                                        key={`${r.symbol}|${r.strategyId}`}
                                         className="border-t border-slate-100 text-slate-800"
                                     >
-                                        <td className="py-1 pr-3">{markets.nameOf(r.symbol)}</td>
+
                                         <td className="py-1 pr-3">
-                                            {r.label} ·{" "}
-                                            {r.side === "CALL"
-                                                ? "Higher"
-                                                : r.side === "PUT"
-                                                    ? "Lower"
-                                                    : "Both"}
+                                            {markets.nameOf(r.symbol)}
                                         </td>
-                                        <td className="py-1 pr-3 tabular-nums">{r.n}</td>
-                                        <td className="py-1 pr-3 tabular-nums">{r.liveTrades ?? 0}</td>
-                                        <td className="py-1 pr-3 tabular-nums">{r.liveWins ?? 0}</td>
-                                        <td className="py-1 pr-3 tabular-nums">{pct(r.winRatePct)}</td>
-                                        <td className="py-1 pr-3 tabular-nums">{pct(r.lowerPct)}</td>
-                                        <td
-                                            className={`py-1 text-xs ${r.status === "qualified"
-                                                ? "text-emerald-700 font-semibold"
-                                                : "text-slate-500"
-                                                }`}
+
+                                        <td className="py-1 pr-3">
+                                            {r.label}
+                                        </td>
+
+                                        <td className="py-1 pr-3 tabular-nums">
+                                            {r.n}
+                                        </td>
+
+                                        <td className="py-1 pr-3 tabular-nums">
+                                            {pct(r.winRatePct)}
+                                        </td>
+
+                                        <td className="py-1 pr-3 tabular-nums">
+                                            {pct(r.lowerPct)}
+                                        </td>
+
+                                        <td className={`py-1 text-xs ${r.status === "qualified"
+                                            ? "text-emerald-700 font-semibold"
+                                            : "text-slate-500"}`}
                                         >
                                             {r.status === "qualified"
                                                 ? "Qualified"
                                                 : r.status === "collecting"
-                                                    ? `Collecting evidence (${r.n}/${neededTrades})`
+                                                    ? `Collecting evidence (${r.n}/${scanValues.minShadowTrades})`
                                                     : "Below break-even"}
                                         </td>
+
                                     </tr>
+
                                 ))}
+
                             </tbody>
+
                         </table>
+
                     </div>
 
                     <p className="mt-1 text-xs text-slate-500">
-                        Paper outcomes are simulated from the signal tick and are not broker results. Live settlements
-                        are evaluated separately; past performance does not guarantee future outcomes.
+                        Paper trades enter on the signal tick; real contracts start on the next tick,
+                        so live results will differ a little.
                     </p>
+
                 </section>
+
             )}
 
-            {!safeRows && (
+            {!rows && (
+
                 <dl className="mt-3 grid grid-cols-3 gap-3 text-sm">
+
                     <div className="rounded-lg bg-slate-50 p-3">
                         <dt className="text-xs text-slate-500">Fast EMA</dt>
                         <dd className="font-semibold tabular-nums text-slate-900">
@@ -819,17 +879,29 @@ export default function BotPanel({
                             {num(indicators.rsi, 1)}
                         </dd>
                     </div>
+
                 </dl>
+
             )}
 
             <section className="mt-6">
-                <h3 className="text-sm font-semibold text-slate-700 mb-2">Trades this session</h3>
 
-                {safeTrades.length === 0 ? (
-                    <p className="text-sm text-slate-500">No trades yet.</p>
+                <h3 className="text-sm font-semibold text-slate-700 mb-2">
+                    Trades this session
+                </h3>
+
+                {trades.length === 0 ? (
+
+                    <p className="text-sm text-slate-500">
+                        No trades yet.
+                    </p>
+
                 ) : (
+
                     <div className="overflow-x-auto">
+
                         <table className="w-full text-sm text-left">
+
                             <thead className="text-xs text-slate-500">
                                 <tr>
                                     <th className="py-1 pr-3">Time</th>
@@ -841,30 +913,58 @@ export default function BotPanel({
                                     <th className="py-1">Why</th>
                                 </tr>
                             </thead>
+
                             <tbody>
-                                {[...safeTrades].reverse().map((t) => (
+
+                                {[...trades].reverse().map((t) => (
+
                                     <tr key={t.id} className="border-t border-slate-100 text-slate-800">
+
                                         <td className="py-1 pr-3 tabular-nums">
                                             {new Date(t.openedAt).toLocaleTimeString()}
                                         </td>
-                                        <td className="py-1 pr-3">{markets.nameOf(t.symbol)}</td>
-                                        <td className="py-1 pr-3">{t.side === "CALL" ? "Higher" : "Lower"}</td>
-                                        <td className="py-1 pr-3 tabular-nums">{t.stake.toFixed(2)}</td>
-                                        <td className="py-1 pr-3">{t.result}</td>
-                                        <td
-                                            className={`py-1 pr-3 tabular-nums ${t.profit !== null && t.profit < 0 ? "text-red-600" : ""
-                                                }`}
+
+                                        <td className="py-1 pr-3">
+                                            {markets.nameOf(t.symbol)}
+                                        </td>
+
+                                        <td className="py-1 pr-3">
+                                            {t.side === "CALL" ? "Higher" : "Lower"}
+                                        </td>
+
+                                        <td className="py-1 pr-3 tabular-nums">
+                                            {t.stake.toFixed(2)}
+                                        </td>
+
+                                        <td className="py-1 pr-3">
+                                            {t.result}
+                                        </td>
+
+                                        <td className={`py-1 pr-3 tabular-nums ${t.profit !== null && t.profit < 0
+                                            ? "text-red-600"
+                                            : ""}`}
                                         >
                                             {t.profit === null ? "—" : money(t.profit)}
                                         </td>
-                                        <td className="py-1 text-xs text-slate-500">{t.reason}</td>
+
+                                        <td className="py-1 text-xs text-slate-500">
+                                            {t.reason}
+                                        </td>
+
                                     </tr>
+
                                 ))}
+
                             </tbody>
+
                         </table>
+
                     </div>
+
                 )}
+
             </section>
+
         </div>
     );
 }

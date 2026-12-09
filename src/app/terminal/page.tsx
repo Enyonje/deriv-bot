@@ -2,26 +2,22 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import BotPanel from "../../components/BotPanel";
-import QuoteBoard from "../../components/QuoteBoard";
-import AgentInsightPanel from "../../components/AgentInsightPanel";
-import LiveMarketChart from "../../components/LiveMarketChart";
+import LiveMarketPanel from "../../components/LiveMarketChart";
+import { useCandles } from "../../hooks/useCandles";
+import { useUnifiedAnalysis } from "../../hooks/useUnifiedAnalysis";
+import type { Profile } from "../../agents/unified-analyst";
 import { useDerivAccount } from "../../hooks/useDerivAccount";
 import {
   useDerivWebSocket,
   type ConnectionStatus,
 } from "../../hooks/useDerivWebSocket";
 
-type StatusDisplay = {
-  label: string;
-  className: string;
-};
 
-const FALLBACK_STATUS: StatusDisplay = {
-  label: "Unknown",
-  className: "text-slate-400",
-};
 
-const STATUS: Record<ConnectionStatus, StatusDisplay> = {
+const STATUS: Record<
+  ConnectionStatus,
+  { label: string; className: string }
+> = {
   disconnected: {
     label: "Disconnected",
     className: "text-slate-400",
@@ -44,15 +40,8 @@ const STATUS: Record<ConnectionStatus, StatusDisplay> = {
   },
 };
 
-function getStatusDisplay(status: unknown): StatusDisplay {
-  if (typeof status === "string" && Object.hasOwn(STATUS, status)) {
-    return STATUS[status as ConnectionStatus];
-  }
-  return FALLBACK_STATUS;
-}
-
 const inputClass =
-  "w-full p-3 rounded-lg border border-slate-700 bg-slate-950 text-slate-100 placeholder:text-slate-500 focus:outline-none focus:ring-2 focus:ring-blue-500";
+  "w-full p-3 rounded-lg border border-slate-300 text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500";
 
 function OnboardingForm({
   saving,
@@ -119,7 +108,7 @@ function OnboardingForm({
       <div>
         <label
           htmlFor="appId"
-          className="block text-sm font-medium text-slate-300 mb-1"
+          className="block text-sm font-medium text-white-300 mb-1"
         >
           App ID
         </label>
@@ -138,7 +127,7 @@ function OnboardingForm({
       <div>
         <label
           htmlFor="pat"
-          className="block text-sm font-medium text-slate-300 mb-1"
+          className="block text-sm font-medium text-white-300 mb-1"
         >
           Personal Access Token
         </label>
@@ -158,7 +147,7 @@ function OnboardingForm({
       <div>
         <label
           htmlFor="accountId"
-          className="block text-sm font-medium text-slate-300 mb-1"
+          className="block text-sm font-medium text-white-300 mb-1"
         >
           Account ID
         </label>
@@ -176,7 +165,7 @@ function OnboardingForm({
       <div>
         <label
           htmlFor="symbol"
-          className="block text-sm font-medium text-slate-300 mb-1"
+          className="block text-sm font-medium text-white-300 mb-1"
         >
           Primary Market Symbol
         </label>
@@ -203,7 +192,7 @@ function OnboardingForm({
       <button
         type="submit"
         disabled={saving}
-        className="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-slate-700 disabled:text-slate-400 disabled:cursor-not-allowed text-white font-semibold p-3 rounded-lg transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-900"
+        className="w-full bg-blue-600 hover:bg-blue-700 disabled:bg-slate-600 disabled:cursor-not-allowed text-white font-semibold p-3 rounded-lg transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-2 focus-visible:ring-offset-slate-800"
       >
         {saving ? "Verifying credentials..." : "Connect Deriv Account"}
       </button>
@@ -215,32 +204,54 @@ export default function DerivBotPage() {
   const acct = useDerivAccount();
   const ws = useDerivWebSocket();
 
-  const [botRunning, setBotRunning] = useState(false);
-  const [manualBusy, setManualBusy] = useState(false);
+  const [, setBotRunning] = useState(false);
+  const [profile, setProfile] = useState<Profile>("strict");
   const [liveAcknowledged, setLiveAcknowledged] = useState(false);
 
-  const logBoxRef = useRef<HTMLDivElement>(null);
-  const logs = Array.isArray(ws.logs) ? ws.logs : [];
+  const logEndRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
-    const el = logBoxRef.current;
-    if (!el) return;
-    const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight <= 64;
-    if (nearBottom) {
-      el.scrollTop = el.scrollHeight;
-    }
-  }, [logs]);
+    const reduceMotion = window.matchMedia(
+      "(prefers-reduced-motion: reduce)"
+    ).matches;
 
-  const statusMeta = getStatusDisplay(ws.status);
-  const busy = ws.status === "connecting" || ws.status === "reconnecting";
+    logEndRef.current?.scrollIntoView({
+      behavior: reduceMotion ? "auto" : "smooth",
+    });
+  }, [ws.logs]);
+
+  const busy =
+    ws.status === "connecting" || ws.status === "reconnecting";
+
   const connected = ws.status === "connected";
 
   const account = acct.account;
   const accountType = account?.accountType ?? ws.accountType;
+
+  // One analysis shared by the chart, the strategy panel and the bot.
+  const liveSymbol = ws.symbol ?? account?.symbol ?? "R_100";
+  const minuteCandles = useCandles({
+    status: ws.status,
+    symbol: account ? liveSymbol : null,
+    granularity: 60,
+    liveTick: ws.tick,
+    send: ws.send,
+    addMessageListener: ws.addMessageListener,
+  });
+  const verdict = useUnifiedAnalysis({
+    symbol: liveSymbol,
+    ticks: ws.priceHistory,
+    candles: minuteCandles.candles,
+    profile,
+  });
+
   const isRealAccount = accountType === "real";
 
+  // Automated trading requires a live connection.
+  // Real accounts additionally require explicit acknowledgement.
   const tradingBlocked =
-    !connected || manualBusy || (isRealAccount && !liveAcknowledged);
+    !connected ||
+    (isRealAccount && !liveAcknowledged);
 
   const balanceText = ws.balance
     ? `${ws.balance.amount.toLocaleString(undefined, {
@@ -257,8 +268,10 @@ export default function DerivBotPage() {
 
   async function handleRemove() {
     ws.disconnect();
+
     setBotRunning(false);
     setLiveAcknowledged(false);
+
     await acct.remove();
   }
 
@@ -290,7 +303,10 @@ export default function DerivBotPage() {
         </div>
 
         {acct.loading ? (
-          <p className="text-slate-400 text-center py-8" role="status">
+          <p
+            className="text-slate-400 text-center py-8"
+            role="status"
+          >
             Loading account configuration...
           </p>
         ) : !account ? (
@@ -304,17 +320,30 @@ export default function DerivBotPage() {
             {/* Account information */}
             <div className="flex flex-wrap justify-between gap-3 bg-slate-950/70 p-3 rounded-xl border border-slate-800 mb-5 text-sm">
               <div>
-                <p className="text-xs text-slate-500">Account ID</p>
-                <p className="text-white font-mono">{account.accountId}</p>
+                <p className="text-xs text-slate-500">
+                  Account ID
+                </p>
+
+                <p className="text-white font-mono">
+                  {account.accountId}
+                </p>
               </div>
 
               <div>
-                <p className="text-xs text-slate-500">Application</p>
-                <p className="text-white font-mono">{account.appId}</p>
+                <p className="text-xs text-slate-500">
+                  Application
+                </p>
+
+                <p className="text-white font-mono">
+                  {account.appId}
+                </p>
               </div>
 
               <div>
-                <p className="text-xs text-slate-500">Account Type</p>
+                <p className="text-xs text-slate-500">
+                  Account Type
+                </p>
+
                 <span
                   className={`inline-flex mt-1 rounded-full px-2.5 py-1 text-xs font-semibold uppercase ${isRealAccount
                     ? "bg-red-500/10 text-red-400 border border-red-500/30"
@@ -334,23 +363,27 @@ export default function DerivBotPage() {
                 </p>
 
                 <p className="mt-2 text-xs leading-relaxed text-red-200/80">
-                  Automated trades will use real funds. Strategy performance is
-                  not guaranteed, and a positive historical win rate does not
-                  guarantee profitability. Verify your risk settings and test the
-                  strategy on a demo account before proceeding.
+                  Automated trades will use real funds. Strategy
+                  performance is not guaranteed, and a positive
+                  historical win rate does not guarantee profitability.
+                  Verify your risk settings and test the strategy on a
+                  demo account before proceeding.
                 </p>
 
                 <label className="mt-4 flex items-start gap-3 cursor-pointer text-sm text-slate-200">
                   <input
                     type="checkbox"
                     checked={liveAcknowledged}
-                    onChange={(e) => setLiveAcknowledged(e.target.checked)}
+                    onChange={(e) =>
+                      setLiveAcknowledged(e.target.checked)
+                    }
                     className="mt-1 h-4 w-4 accent-red-500"
                   />
 
                   <span>
-                    I understand that automated trading can lose real money and I
-                    authorize the bot to operate on this account.
+                    I understand that automated trading can lose real
+                    money and I authorize the bot to operate on this
+                    account.
                   </span>
                 </label>
               </div>
@@ -387,25 +420,32 @@ export default function DerivBotPage() {
               aria-live="polite"
             >
               <div className="flex justify-between items-center bg-slate-950/60 p-3 rounded-lg">
-                <dt className="text-slate-400">Gateway Status</dt>
+                <dt className="text-slate-400">
+                  Gateway Status
+                </dt>
 
-                <dd className={`font-semibold font-mono ${statusMeta.className}`}>
-                  {statusMeta.label}
+                <dd
+                  className={`font-semibold font-mono ${STATUS[ws.status].className}`}
+                >
+                  {STATUS[ws.status].label}
                 </dd>
               </div>
 
               <div className="flex justify-between items-center bg-slate-950/60 p-3 rounded-lg">
-                <dt className="text-slate-400">Portfolio Balance</dt>
+                <dt className="text-slate-400">
+                  Portfolio Balance
+                </dt>
 
-                <dd className="font-bold text-white font-mono">{balanceText}</dd>
+                <dd className="font-bold text-white font-mono">
+                  {balanceText}
+                </dd>
               </div>
 
               <div className="flex justify-between items-center bg-slate-950/60 p-3 rounded-lg">
                 <dt className="text-slate-400">
                   Market Feed
                   <span className="text-slate-500">
-                    {" "}
-                    ({ws.symbol ?? account.symbol})
+                    {" "}({ws.symbol ?? account.symbol})
                   </span>
                 </dt>
 
@@ -423,7 +463,9 @@ export default function DerivBotPage() {
                 </p>
 
                 <span
-                  className={`text-xs font-semibold ${tradingBlocked ? "text-amber-400" : "text-emerald-400"
+                  className={`text-xs font-semibold ${tradingBlocked
+                    ? "text-amber-400"
+                    : "text-emerald-400"
                     }`}
                 >
                   {tradingBlocked ? "Blocked" : "Ready"}
@@ -433,16 +475,17 @@ export default function DerivBotPage() {
               <p className="text-xs text-slate-400 mt-2">
                 {!connected
                   ? "Connect the Deriv gateway before starting automated trading."
-                  : manualBusy
-                    ? "A manual trading operation is in progress."
-                    : isRealAccount && !liveAcknowledged
-                      ? "Acknowledge the real-account risk warning to enable automated trading."
-                      : "Connection and account acknowledgement checks passed. The bot's internal risk and strategy checks still apply."}
+                  : isRealAccount && !liveAcknowledged
+                    ? "Acknowledge the real-account risk warning to enable automated trading."
+                    : "Connection and account acknowledgement checks passed. The bot's internal risk and strategy checks still apply."}
               </p>
             </div>
 
             {/* Telemetry */}
-            <section className="mt-6" aria-labelledby="activity-heading">
+            <section
+              className="mt-6"
+              aria-labelledby="activity-heading"
+            >
               <div className="flex justify-between items-center mb-2">
                 <h2
                   id="activity-heading"
@@ -457,16 +500,17 @@ export default function DerivBotPage() {
               </div>
 
               <div
-                ref={logBoxRef}
                 role="log"
                 aria-live="polite"
                 aria-relevant="additions"
                 tabIndex={0}
                 className="bg-black text-emerald-400 p-4 h-60 overflow-y-auto rounded-xl font-mono text-xs whitespace-pre-wrap shadow-inner border border-slate-800 focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"
               >
-                {logs.length === 0
+                {ws.logs.length === 0
                   ? "System initialized. Connect the Deriv gateway to begin receiving market data."
-                  : logs.join("\n")}
+                  : ws.logs.join("\n")}
+
+                <div ref={logEndRef} />
               </div>
             </section>
 
@@ -486,7 +530,10 @@ export default function DerivBotPage() {
             </div>
 
             {acct.error && (
-              <p role="alert" className="mt-3 text-sm text-red-400">
+              <p
+                role="alert"
+                className="mt-3 text-sm text-red-400"
+              >
                 {acct.error}
               </p>
             )}
@@ -496,29 +543,24 @@ export default function DerivBotPage() {
 
       {/* Trading components */}
       {account && (
-        <div className="w-full max-w-2xl space-y-6">
-          <LiveMarketChart
-            symbol={ws.symbol ?? account.symbol}
-            prices={ws.priceHistory}
-          />
-          <AgentInsightPanel
-            symbol={ws.symbol ?? account.symbol}
-            prices={ws.priceHistory}
-          />
-          <QuoteBoard
+        <div className="w-full max-w-4xl space-y-6">
+          <LiveMarketPanel
             ws={ws}
-            accountType={account.accountType}
-            symbol={account.symbol}
-            botRunning={botRunning}
-            onManualBusyChange={setManualBusy}
+            symbol={liveSymbol}
+            verdict={verdict}
+            baseCandles={minuteCandles.candles}
+            profile={profile}
           />
 
           <BotPanel
             ws={ws}
             accountType={account.accountType}
-            symbol={ws.symbol ?? account.symbol}
+            symbol={liveSymbol}
             blocked={tradingBlocked}
             onRunningChange={setBotRunning}
+            verdict={verdict}
+            profile={profile}
+            onProfileChange={setProfile}
           />
         </div>
       )}
