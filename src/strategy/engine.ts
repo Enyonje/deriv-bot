@@ -1,8 +1,9 @@
 import { RiskManager, type RiskStats } from "./risk";
 import type { BotSettings } from "./settings";
 import { EmaRsiStrategy, type IndicatorView, type Side } from "./strategy";
-import { analyseMarket } from "../agents/market-intelligence";
-import { evaluateStrategies } from "../agents/strategy-agent";
+import { analyseUnified, type Profile, type StrategyLedger, type UnifiedVerdict } from "../agents/unified-analyst";
+import { CandleBuilder, parseCandles, wilsonBoundsPct } from "../agents/technicals";
+import { breakevenWinRatePct } from "./scanner";
 
 export type Phase =
     | "stopped"
@@ -23,13 +24,12 @@ export interface TradeRecord {
     contractId: number | null;
     openedAt: number;
     side: Side;
-    /** Strategy that generated the trade, when running the adaptive scanner. */
-    strategyId?: string;
     stake: number;
     buyPrice: number | null;
     profit: number | null;
     result: "pending" | "open" | "won" | "lost" | "breakeven" | "unknown";
     reason: string;
+    strategyId?: string;
     executionLatencyMs?: number;
 }
 
@@ -44,18 +44,16 @@ export interface BotSnapshot {
     strategies?: StrategyRow[];
     evidenceNote?: string;
     volatilityIndex?: number;
+    /** The unified analyst's latest verdict for the traded market (single-market mode). */
+    verdict?: UnifiedVerdict;
 }
 
 export interface StrategyRow {
     symbol: string;
     strategyId: string;
-    side?: "CALL" | "PUT";
     label: string;
     n: number;
     wins: number;
-    /** Broker-confirmed settlements only; excludes paper observations. */
-    liveTrades?: number;
-    liveWins?: number;
     winRatePct: number | null;
     lowerPct: number | null;
     status: "collecting" | "qualified" | "below_breakeven";
@@ -88,7 +86,16 @@ export interface EngineDeps {
     log: (message: string) => void;
     onTelemetry?: (event: string, meta: Record<string, any>) => void;
     now?: () => number;
+    /** Shared record of strategy results; the analyst reads it and the engine writes to it. */
+    ledger?: StrategyLedger;
+    onLedgerChange?: () => void;
+    profile?: Profile;
+    breakevenPct?: number;
 }
+
+/** Minimum settled trades before the engine will judge whether the strategy has any edge. */
+const EDGE_GUARD_MIN_TRADES = 30;
+const CANDLE_HISTORY_REQ = 6_100_000;
 
 interface Pending {
     kind: "proposal" | "buy";
@@ -139,7 +146,9 @@ export class TradingEngine implements BotEngine {
     private subscriptionId: string | null = null;
     private cooldownUntil = 0;
     private apiErrors = 0;
-    private lastSignal: { side: Side; reason: string; timestamp: number } | null = null;
+    private lastSignal: { side: Side; reason: string; timestamp: number; strategyId?: string } | null = null;
+    private readonly candles = new CandleBuilder(60);
+    private lastVerdict: UnifiedVerdict | undefined;
 
     /** Rolling live-price history consumed by the market-analysis agents. */
     private marketHistory: number[] = [];
@@ -167,6 +176,7 @@ export class TradingEngine implements BotEngine {
             trades: this.trades.slice(-MAX_TRADES_KEPT),
             stats: this.risk.stats(),
             indicators: this.strategy.view(),
+            verdict: this.lastVerdict,
         };
     }
 
@@ -189,6 +199,17 @@ export class TradingEngine implements BotEngine {
         this.notifyTelemetry("bot_started", {
             symbol: this.deps.symbol,
             stake: this.deps.settings.stake,
+        });
+
+        // Seed 1-minute candles so the analyst has higher-timeframe context immediately.
+        this.deps.send({
+            ticks_history: this.deps.symbol,
+            adjust_start_time: 1,
+            count: 120,
+            end: "latest",
+            style: "candles",
+            granularity: 60,
+            req_id: CANDLE_HISTORY_REQ,
         });
 
         this.emit();
@@ -266,11 +287,24 @@ export class TradingEngine implements BotEngine {
             }
 
             const quote = Number(msg.tick?.quote);
+            const epoch = Number(msg.tick?.epoch);
 
             if (Number.isFinite(quote)) {
-                this.onTick(quote);
+                this.onTick(quote, Number.isFinite(epoch) ? epoch : this.now() / 1000);
             }
 
+            return;
+        }
+
+        if (msg.req_id === CANDLE_HISTORY_REQ) {
+            if (msg.error) {
+                this.deps.log(`Candle history unavailable (${msg.error.message ?? "error"}); building candles from live ticks instead.`);
+            } else if (msg.msg_type === "candles") {
+                const history = parseCandles(msg.candles);
+                const live = this.candles.candles.filter((c) => !history.some((h) => h.time === c.time));
+                this.candles.seed([...history, ...live.filter((c) => !history.length || c.time > history[history.length - 1].time)]);
+                this.deps.log(`Loaded ${history.length} one-minute candles for higher-timeframe analysis.`);
+            }
             return;
         }
 
@@ -362,7 +396,7 @@ export class TradingEngine implements BotEngine {
         }
     }
 
-    private onTick(price: number) {
+    private onTick(price: number, epoch: number) {
         // Keep the legacy indicator stream current.
         this.strategy.update(price);
 
@@ -377,14 +411,19 @@ export class TradingEngine implements BotEngine {
 
         this.checkTimeouts(timestamp);
 
-        const analysis = analyseMarket({
-            symbol: this.deps.symbol,
-            prices: this.marketHistory,
-            timestamp,
-        });
+        this.candles.push(epoch, price);
 
-        const agentSignals = evaluateStrategies(analysis);
-        const selected = agentSignals[0] ?? null;
+        const verdict = analyseUnified({
+            symbol: this.deps.symbol,
+            ticks: this.marketHistory,
+            candles: this.candles.candles.slice(),
+            ledger: this.deps.ledger,
+            profile: this.deps.profile ?? "strict",
+            breakevenPct: this.deps.breakevenPct,
+            now: timestamp,
+        });
+        this.lastVerdict = verdict;
+        const analysis = verdict.analysis;
 
         if (
             this.phase === "warming_up" &&
@@ -393,7 +432,7 @@ export class TradingEngine implements BotEngine {
             this.phase = "idle";
 
             this.deps.log(
-                `Market-analysis agent ready on ${this.deps.symbol}: ${analysis.regime} regime, ${analysis.observations} observations.`,
+                `Analyst ready on ${this.deps.symbol}: ${analysis.regime} regime, ${analysis.observations} ticks, ${verdict.context.candleCount} candles.`,
             );
         }
 
@@ -405,16 +444,12 @@ export class TradingEngine implements BotEngine {
         }
 
         // Avoid repeatedly entering on the same persistent signal.
-        if (!selected) {
+        if (verdict.verdict === "WAIT") {
             this.agentSignalArmed = true;
         }
 
         if (
-            selected &&
-            (selected.side === "CALL" || selected.side === "PUT") &&
-            Number.isFinite(selected.confidence) &&
-            selected.confidence >= 0 &&
-            selected.confidence <= 100 &&
+            verdict.verdict !== "WAIT" &&
             this.phase === "idle" &&
             this.enabled &&
             this.agentSignalArmed
@@ -422,14 +457,14 @@ export class TradingEngine implements BotEngine {
             this.agentSignalArmed = false;
 
             const reason =
-                `${selected.strategyId} · ${selected.confidence.toFixed(0)}% confidence · ` +
-                `${analysis.regime} market: ${selected.reason}`;
+                `${verdict.strategyId} · score ${verdict.score} · ${analysis.regime} market: ` +
+                verdict.reasons.join(" | ");
 
             this.deps.log(
-                `🧠 Market-analysis agent approved a ${selected.side} candidate: ${reason}`,
+                `🧠 Analyst + strategy agree on ${verdict.verdict}: ${reason}`,
             );
 
-            this.requestProposal(selected.side, reason);
+            this.requestProposal(verdict.verdict, reason, verdict.strategyId ?? undefined);
         }
 
         this.emit();
@@ -463,7 +498,7 @@ export class TradingEngine implements BotEngine {
         }
     }
 
-    private requestProposal(side: Side, reason: string) {
+    private requestProposal(side: Side, reason: string, strategyId?: string) {
         const riskCheck = this.risk.check();
 
         if (!riskCheck.ok) {
@@ -506,6 +541,7 @@ export class TradingEngine implements BotEngine {
             side,
             reason,
             timestamp: this.now(),
+            strategyId,
         };
 
         this.deps.log(
@@ -580,6 +616,7 @@ export class TradingEngine implements BotEngine {
             profit: null,
             result: "pending",
             reason: signal.reason,
+            strategyId: signal.strategyId,
             executionLatencyMs: currentTime - signal.timestamp,
         };
 
@@ -734,6 +771,11 @@ export class TradingEngine implements BotEngine {
 
         this.risk.recordResult(profit);
 
+        if (profit !== 0 && this.deps.ledger) {
+            this.deps.ledger.record(trade.strategyId ?? "unknown", profit > 0);
+            this.deps.onLedgerChange?.();
+        }
+
         const outcomeText =
             profit > 0
                 ? "✅ WON"
@@ -761,6 +803,20 @@ export class TradingEngine implements BotEngine {
                 `Circuit Breaker Triggered: ${riskCheck.reason}`,
             );
             return;
+        }
+
+        // Edge guard: stop when the session is statistically confirmed to be losing after costs.
+        const st = this.risk.stats();
+        const decided = st.wins + st.losses;
+        if (decided >= EDGE_GUARD_MIN_TRADES) {
+            const b = wilsonBoundsPct(st.wins, decided);
+            const be = this.deps.breakevenPct ?? breakevenWinRatePct(this.trades) ?? 55;
+            if (b && b.upper < be) {
+                this.halt(
+                    `No edge: ${st.wins}/${decided} won; even the optimistic estimate (${b.upper.toFixed(0)}%) is below break-even (${be.toFixed(0)}%).`,
+                );
+                return;
+            }
         }
 
         this.finishCycle();

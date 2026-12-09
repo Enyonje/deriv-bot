@@ -38,6 +38,7 @@
     "src/agents/agent"
   ],
   "exclude": [
-    "node_modules"
+    "node_modules",
+    "worker"
   ]
 }

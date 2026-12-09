@@ -50,3 +50,17 @@ Never treat the `confidence` field as a win probability. It is only a rule-based
 ## Existing Deriv onboarding
 
 The project retains the existing Deriv onboarding/session routes and encrypted-cookie design. Copy `.env.example` to `.env.local` for local development and set the required secrets. For deployment, add the same variables in your hosting provider dashboard. Keep `DERIV_ALLOW_REAL=false` until you have independently validated the exact deployed build. Never commit PATs, API tokens, or production secrets.
+
+## Unified analyst, live chart and background mode
+
+- `src/agents/unified-analyst.ts` merges the market-analysis agent and the strategy agent into one decision. A trade needs a strategy signal, a tradable regime, 1-minute trend agreement (EMA20/50), MACD agreement, room before the nearest swing support/resistance, and a score above the selected profile threshold (Strict 78, Balanced 70).
+- Feedback loop: every settled trade is written to a per-strategy ledger (saved in the browser). A strategy whose 95% upper bound sits below break-even after 20 trades is vetoed; a proven one earns a small score bonus. The single-market bot also halts after 30 trades if the session is statistically below break-even.
+- Multi-market scanner mode keeps its own strategies and adds the analyst as a second opinion that can veto a signal it has evidence against.
+- `LiveMarketPanel` replaces the old manual trade panel: live candles (1m to 4h), EMA, Bollinger, RSI, MACD, support/resistance, hover OHLC, and a market-watch table that analyses six markets with the same analyst.
+- "Test on last 5,000 ticks" runs a walk-forward backtest and reports the win rate with a 95% interval, so any win-rate claim is measured rather than assumed.
+- Background mode: screen wake-lock, tab-title status, close-tab warning, and notifications while the tab is hidden. A browser cannot run once the tab is closed or the device sleeps; 24/7 operation needs a server-side runner.
+- `npx tsx --test tests/*.test.ts` runs the suite.
+
+## Background worker
+
+`worker/server.ts` plus `/api/worker/*` let the adaptive scanner run on a server. See `worker/README.md` for setup.

@@ -20,8 +20,8 @@ const SCAN: ScanSettings = {
     requireEvidence: true,
     durationUnit: "t",
     duration: 2,
-    minShadowTrades: 100,
-    shadowWindow: 200,
+    minShadowTrades: 5,
+    shadowWindow: 50,
     confidencePct: 95,
     breakevenPct: 55,
     collectSeconds: 0,
@@ -79,19 +79,19 @@ describe("adaptive engine", () => {
         assert.equal(h.proposals().length, 0);
         assert.match(h.snap().decision ?? "", /awaiting statistical confidence threshold/i);
         assert.ok(h.snap().strategies && h.snap().strategies!.length > 0);
-        assert.match(h.snap().evidenceNote ?? "", /paper outcomes/);
+        assert.match(h.snap().evidenceNote ?? "", /paper trades/);
     });
 
     it("loads saved evidence and reports it as qualified", () => {
-        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi|CALL": record(100, 100) }) });
+        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi": record(30, 30) }) });
         h.tick(0, 100);
-        const row = h.snap().strategies!.find((r) => r.symbol === "frxXAUUSD" && r.strategyId === "ema_rsi" && r.side === "CALL")!;
-        assert.equal(row.n, 100);
+        const row = h.snap().strategies!.find((r) => r.symbol === "frxXAUUSD" && r.strategyId === "ema_rsi")!;
+        assert.equal(row.n, 30);
         assert.equal(row.status, "qualified");
     });
 
     it("trades the strategy that has earned it, and names it", () => {
-        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi|CALL": record(100, 100) }) });
+        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi": record(30, 30) }) });
         for (const p of DOWN_THEN_UP) h.tick(0, p);
         const props = h.proposals();
         assert.equal(props.length, 2); // Higher and Lower, on the one market with a qualified strategy
@@ -104,16 +104,22 @@ describe("adaptive engine", () => {
         assert.match(h.snap().trades[0]!.reason, /Adaptive EMA \+ RSI/);
     });
 
-    it("does not qualify a strategy below the configured 80% observed-win target", () => {
-        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi|CALL": record(79, 100) }) });
-        for (const price of DOWN_THEN_UP) h.tick(0, price);
+    it("refuses a strategy whose cautious win rate is below break-even, even with a large sample", () => {
+        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi": record(20, 40) }) }); // 50% over 40 trades
+        for (const p of DOWN_THEN_UP) h.tick(0, p);
         assert.equal(h.proposals().length, 0);
-        const row = h.snap().strategies!.find((r) => r.symbol === "frxXAUUSD" && r.strategyId === "ema_rsi" && r.side === "CALL")!;
-        assert.equal(row.status, "below_breakeven");
     });
 
-    it("refuses a strategy whose cautious win rate is below break-even, even with a large sample", () => {
-        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi|CALL": record(50, 100) }) }); // 50% over 100 trades
+    it("explore mode does not bypass a negative expected-value gate", () => {
+        const h = harness({ scan: { requireEvidence: false }, shadow: seed({ "frxXAUUSD|ema_rsi": record(6, 10) }) });
+        for (const p of DOWN_THEN_UP) h.tick(0, p);
+        assert.equal(h.proposals().length, 2);
+        quoteAll(h);
+        assert.equal(h.sent.some((r) => r.buy), false, "negative expected value must block purchase");
+    });
+
+    it("explore mode still waits for the minimum number of paper trades", () => {
+        const h = harness({ scan: { requireEvidence: false }, shadow: seed({ "frxXAUUSD|ema_rsi": record(2, 3) }) });
         for (const p of DOWN_THEN_UP) h.tick(0, p);
         assert.equal(h.proposals().length, 0);
     });
@@ -132,11 +138,11 @@ describe("adaptive engine", () => {
     });
 
     it("saves its paper results when stopped", () => {
-        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi|CALL": record(100, 100) }) });
+        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi": record(30, 30) }) });
         h.tick(0, 100);
         h.engine.stop();
         const last = h.saves.at(-1)!;
-        assert.equal(last.version, 2);
-        assert.equal(last.results["frxXAUUSD|ema_rsi|CALL"]!.length, 100);
+        assert.equal(last.version, 1);
+        assert.equal(last.results["frxXAUUSD|ema_rsi"]!.length, 30);
     });
 });

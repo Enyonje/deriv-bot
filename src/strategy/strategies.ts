@@ -25,11 +25,13 @@ export const STRATEGY_LABELS: Record<StrategyId, string> = {
     breakout: "Confirmed Momentum Breakout"
 };
 
-const MIN_SAMPLES_FOR_QUALIFICATION = 25;
+const MIN_SAMPLES_FOR_QUALIFICATION = 100;
 const WILSON_Z = 1.96;
 
-const MIN_SIGNAL_CONFIDENCE = 65;
+const MIN_SIGNAL_CONFIDENCE = 70;
 const MAX_VOLATILITY_RATIO = 3.0;
+
+type Zone = -1 | 0 | 1;
 
 type MarketRegime =
     | "bullish"
@@ -77,6 +79,7 @@ function calculateEMA(values: number[], period: number): number {
     if (values.length === 0) return 0;
 
     const k = 2 / (period + 1);
+
     let ema = values[0];
 
     for (let i = 1; i < values.length; i++) {
@@ -141,6 +144,7 @@ function classifyMarket(
     averageVolatility: number,
     efficiency: number
 ): MarketRegime {
+
     if (
         averageVolatility > 0 &&
         volatility / averageVolatility > MAX_VOLATILITY_RATIO
@@ -148,22 +152,24 @@ function classifyMarket(
         return "volatile";
     }
 
-    if (efficiency < 0.22) {
+    if (efficiency < 0.20) {
         return "ranging";
     }
 
-    if (fast > slow) {
+    if (fast > slow && efficiency >= 0.25) {
         return "bullish";
     }
 
-    if (fast < slow) {
+    if (fast < slow && efficiency >= 0.25) {
         return "bearish";
     }
 
     return "unknown";
 }
 
-function calculateConfidence(conditions: boolean[]): number {
+function calculateConfidence(
+    conditions: boolean[]
+): number {
     if (conditions.length === 0) return 0;
 
     const passed = conditions.filter(Boolean).length;
@@ -185,22 +191,40 @@ class MarketAnalyzer {
     update(price: number): MarketContext {
         this.prices.push(price);
 
-        const maxWindow = Math.max(this.slowPeriod * 3, 100);
+        const maxWindow = Math.max(
+            this.slowPeriod * 3,
+            100
+        );
 
         if (this.prices.length > maxWindow) {
             this.prices.shift();
         }
 
-        const fast = calculateEMA(this.prices, this.fastPeriod);
-        const slow = calculateEMA(this.prices, this.slowPeriod);
+        const fast = calculateEMA(
+            this.prices,
+            this.fastPeriod
+        );
 
-        const volatility = calculateVolatility(this.prices.slice(-20));
+        const slow = calculateEMA(
+            this.prices,
+            this.slowPeriod
+        );
+
+        const volatility = calculateVolatility(
+            this.prices.slice(-20)
+        );
+
         const averageVolatility = calculateVolatility(
             this.prices.slice(-Math.min(80, this.prices.length))
         );
 
-        const efficiency = calculateEfficiency(this.prices.slice(-20));
-        const momentum = calculateMomentum(this.prices);
+        const efficiency = calculateEfficiency(
+            this.prices.slice(-20)
+        );
+
+        const momentum = calculateMomentum(
+            this.prices
+        );
 
         const volatilityRatio =
             averageVolatility > 0
@@ -232,6 +256,9 @@ class MarketAnalyzer {
 /**
  * Strategy 1:
  * Adaptive EMA + RSI.
+ *
+ * Only accepts momentum signals aligned with
+ * the broader market direction.
  */
 class EmaRsiPool implements PoolStrategy {
     readonly id = "ema_rsi" as const;
@@ -244,47 +271,19 @@ class EmaRsiPool implements PoolStrategy {
 
     update(price: number, market: MarketContext): Signal | null {
         const rsi = this.rsi.update(price);
-        if (rsi === null || market.volatilityRatio > 2.5) return null;
+        if (rsi === null || market.volatilityRatio > 2) return null;
 
-        // Reset lock when RSI pulls back to neutral so fresh trend legs can trigger
-        if (rsi >= 45 && rsi <= 55) {
-            this.lastSignalSide = null;
-        }
-
-        if (
-            market.regime === "bullish" &&
-            market.emaFast > market.emaSlow &&
-            market.momentum > 0 &&
-            rsi > 50 &&
-            rsi <= this.params.rsiOverbought
-        ) {
+        if (market.regime === "bullish" && market.emaFast > market.emaSlow && market.momentum > 0 && rsi > 50 && rsi <= this.params.rsiOverbought) {
             if (this.lastSignalSide === "CALL") return null;
             this.lastSignalSide = "CALL";
-            return {
-                side: "CALL",
-                reason: `Trend-confirmed EMA/RSI bullish alignment (RSI ${rsi.toFixed(1)})`
-            };
+            return { side: "CALL", reason: `Trend-confirmed EMA/RSI bullish alignment (RSI ${rsi.toFixed(1)})` };
         }
-
-        if (
-            market.regime === "bearish" &&
-            market.emaFast < market.emaSlow &&
-            market.momentum < 0 &&
-            rsi < 50 &&
-            rsi >= this.params.rsiOversold
-        ) {
+        if (market.regime === "bearish" && market.emaFast < market.emaSlow && market.momentum < 0 && rsi < 50 && rsi >= this.params.rsiOversold) {
             if (this.lastSignalSide === "PUT") return null;
             this.lastSignalSide = "PUT";
-            return {
-                side: "PUT",
-                reason: `Trend-confirmed EMA/RSI bearish alignment (RSI ${rsi.toFixed(1)})`
-            };
+            return { side: "PUT", reason: `Trend-confirmed EMA/RSI bearish alignment (RSI ${rsi.toFixed(1)})` };
         }
-
-        if (market.regime === "ranging" || market.regime === "unknown") {
-            this.lastSignalSide = null;
-        }
-
+        if (market.regime === "ranging" || market.regime === "unknown") this.lastSignalSide = null;
         return null;
     }
 }
@@ -292,30 +291,41 @@ class EmaRsiPool implements PoolStrategy {
 /**
  * Strategy 2:
  * Confirmed RSI mean reversion.
+ *
+ * Does not enter simply because RSI becomes oversold.
+ * Waits for RSI to recover through the threshold.
  */
 class RsiReversion implements PoolStrategy {
     readonly id = "rsi_reversion" as const;
+
     private readonly rsi: Rsi;
+
     private previousRsi: number | null = null;
 
     constructor(private readonly params: StrategyParams) {
         this.rsi = new Rsi(params.rsiPeriod);
     }
 
-    update(price: number, market: MarketContext): Signal | null {
+    update(
+        price: number,
+        market: MarketContext
+    ): Signal | null {
+
         const r = this.rsi.update(price);
+
         if (r === null) return null;
 
         const previous = this.previousRsi;
+
         this.previousRsi = r;
 
-        if (market.regime === "volatile" || market.volatilityRatio > 2.2) {
-            return null;
-        }
+        if (market.regime !== "ranging") return null;
+
+        if (market.volatilityRatio > 1.8) return null;
 
         if (previous === null) return null;
 
-        // Oversold recovery confirmation
+        // Oversold recovery confirmation.
         if (
             previous < this.params.rsiOversold &&
             r >= this.params.rsiOversold
@@ -326,7 +336,7 @@ class RsiReversion implements PoolStrategy {
             };
         }
 
-        // Overbought reversal confirmation
+        // Overbought reversal confirmation.
         if (
             previous > this.params.rsiOverbought &&
             r <= this.params.rsiOverbought
@@ -349,8 +359,11 @@ class BollingerReversion implements PoolStrategy {
     readonly id = "bollinger_reversion" as const;
 
     private readonly window: number[] = [];
+
     private readonly period: number;
+
     private readonly multiplier = 2.0;
+
     private previousZ = 0;
 
     constructor(period: number) {
@@ -361,6 +374,7 @@ class BollingerReversion implements PoolStrategy {
         price: number,
         market: MarketContext
     ): Signal | null {
+
         this.window.push(price);
 
         if (this.window.length > this.period) {
@@ -368,6 +382,16 @@ class BollingerReversion implements PoolStrategy {
         }
 
         if (this.window.length < this.period) {
+            return null;
+        }
+
+        if (market.regime !== "ranging") {
+            this.previousZ = 0;
+            return null;
+        }
+
+        if (market.volatilityRatio > 1.8) {
+            this.previousZ = 0;
             return null;
         }
 
@@ -387,17 +411,12 @@ class BollingerReversion implements PoolStrategy {
         if (sd === 0) return null;
 
         const z = (price - mean) / sd;
+
         const previous = this.previousZ;
 
-        // Always track previousZ even if regime temporarily shifts at band extremes
         this.previousZ = z;
 
-        // Only block during extreme volatility spikes, not normal trends
-        if (market.regime === "volatile" || market.volatilityRatio > 2.2) {
-            return null;
-        }
-
-        // Require price to re-enter from the extreme zone
+        // Require price to re-enter the extreme zone.
         if (
             previous <= -this.multiplier &&
             z > -this.multiplier
@@ -425,12 +444,16 @@ class BollingerReversion implements PoolStrategy {
 /**
  * Strategy 4:
  * Confirmed breakout.
+ *
+ * Requires a breakout and momentum confirmation.
  */
 class Breakout implements PoolStrategy {
     readonly id = "breakout" as const;
 
     private readonly window: number[] = [];
+
     private readonly period: number;
+
     private previousPrice: number | null = null;
 
     constructor(period: number) {
@@ -441,6 +464,7 @@ class Breakout implements PoolStrategy {
         price: number,
         market: MarketContext
     ): Signal | null {
+
         if (this.window.length < this.period) {
             this.window.push(price);
             this.previousPrice = price;
@@ -449,19 +473,19 @@ class Breakout implements PoolStrategy {
 
         const high = Math.max(...this.window);
         const low = Math.min(...this.window);
+
         const previous = this.previousPrice;
 
         this.previousPrice = price;
 
         let signal: Signal | null = null;
 
-        // Allow breakouts when EMA aligns and volatility isn't extreme (< 2.8)
         if (
-            market.emaFast > market.emaSlow &&
+            market.regime === "bullish" &&
             price > high &&
             previous !== null &&
             market.momentum > 0 &&
-            market.volatilityRatio < 2.8
+            market.volatilityRatio < 2
         ) {
             signal = {
                 side: "CALL",
@@ -470,11 +494,11 @@ class Breakout implements PoolStrategy {
         }
 
         if (
-            market.emaFast < market.emaSlow &&
+            market.regime === "bearish" &&
             price < low &&
             previous !== null &&
             market.momentum < 0 &&
-            market.volatilityRatio < 2.8
+            market.volatilityRatio < 2
         ) {
             signal = {
                 side: "PUT",
@@ -494,13 +518,21 @@ class Breakout implements PoolStrategy {
 
 /**
  * Adaptive Strategy Pool.
+ *
+ * Runs four independent strategies against
+ * a shared market-analysis engine.
  */
 export class PoolTracker {
     private readonly strategies: PoolStrategy[];
+
     private readonly analyzer: MarketAnalyzer;
+
     private ticks = 0;
+
     private last: number | null = null;
+
     private readonly warmup: number;
+
     private currentMarket: MarketContext | null = null;
 
     private readonly performanceLedger = new Map<
@@ -512,11 +544,8 @@ export class PoolTracker {
         readonly symbol: string,
         params: StrategyParams
     ) {
-        // Use fastPeriod if available on params, otherwise fallback cleanly
-        const fastPeriod = (params as { fastPeriod?: number }).fastPeriod ?? Math.max(5, Math.floor(params.slowPeriod / 2));
-
         this.analyzer = new MarketAnalyzer(
-            fastPeriod,
+            params.rsiPeriod,
             params.slowPeriod
         );
 
@@ -527,11 +556,11 @@ export class PoolTracker {
             new Breakout(params.slowPeriod)
         ];
 
-        // Cap warmup so engine doesn't wait hundreds of ticks before evaluating
-        this.warmup = Math.min(
-            Math.max(params.slowPeriod * 2, params.rsiPeriod + 5),
-            60
-        );
+        this.warmup =
+            Math.max(
+                params.slowPeriod * 3,
+                params.rsiPeriod * 2
+            );
 
         for (const strategy of this.strategies) {
             this.performanceLedger.set(
@@ -561,10 +590,13 @@ export class PoolTracker {
         strategyId: StrategyId,
         won: boolean
     ): void {
+
         const stats = this.performanceLedger.get(strategyId);
+
         if (!stats) return;
 
         stats.trades++;
+
         if (won) {
             stats.wins++;
         }
@@ -574,17 +606,27 @@ export class PoolTracker {
         wins: number,
         trades: number
     ): number {
+
         if (trades === 0) return 0;
 
         const p = wins / trades;
+
         const z = WILSON_Z;
+
         const z2 = z * z;
+
         const denominator = 1 + z2 / trades;
-        const center = p + z2 / (2 * trades);
+
+        const center =
+            p + z2 / (2 * trades);
+
         const adjustment =
             z *
             Math.sqrt(
-                (p * (1 - p) + z2 / (4 * trades)) / trades
+                (
+                    p * (1 - p) +
+                    z2 / (4 * trades)
+                ) / trades
             );
 
         return Math.max(
@@ -594,9 +636,11 @@ export class PoolTracker {
     }
 
     getMetrics(): StrategyPerformanceMetrics[] {
+
         const metrics: StrategyPerformanceMetrics[] = [];
 
         for (const [id, stats] of this.performanceLedger) {
+
             const winRate =
                 stats.trades > 0
                     ? stats.wins / stats.trades
@@ -614,11 +658,12 @@ export class PoolTracker {
                 "collecting";
 
             if (stats.trades >= MIN_SAMPLES_FOR_QUALIFICATION) {
+
                 status =
                     winRate !== null &&
-                        winRate >= 0.55 &&
+                        winRate >= 0.60 &&
                         lowerBound !== null &&
-                        lowerBound >= 0.48
+                        lowerBound >= 0.50
                         ? "qualified"
                         : "below_breakeven";
             }
@@ -628,14 +673,17 @@ export class PoolTracker {
                 label: STRATEGY_LABELS[id],
                 trades: stats.trades,
                 wins: stats.wins,
+
                 winRatePct:
                     winRate !== null
                         ? Math.round(winRate * 1000) / 10
                         : null,
+
                 lowerBoundPct:
                     lowerBound !== null
                         ? Math.round(lowerBound * 1000) / 10
                         : null,
+
                 status
             });
         }
@@ -649,46 +697,38 @@ export class PoolTracker {
     }
 
     update(price: number): PoolSignal[] {
+
         if (!Number.isFinite(price) || price <= 0) {
             return [];
         }
 
-        const prevMomentum = this.currentMarket?.momentum ?? 0;
-
         this.ticks++;
+
         this.last = price;
 
         const market = this.analyzer.update(price);
+
         this.currentMarket = market;
 
         const output: PoolSignal[] = [];
         const marketIsVolatile = market.regime === "volatile";
 
+        // Keep each strategy's indicator state warm from the first tick.
+        // Suppress emitted signals until the shared market analyzer is ready.
         for (const strategy of this.strategies) {
             const signal = strategy.update(price, market);
             if (!signal || !this.ready || marketIsVolatile) continue;
 
-            const isMeanReversion =
-                strategy.id === "rsi_reversion" ||
-                strategy.id === "bollinger_reversion";
-
-            // Mean reversion needs momentum turning/slowing, not trending in the signal direction
-            const momentumConfirmed = isMeanReversion
-                ? (signal.side === "CALL"
-                    ? market.momentum >= prevMomentum
-                    : market.momentum <= prevMomentum)
-                : (signal.side === "CALL"
-                    ? market.momentum > 0
-                    : market.momentum < 0);
-
-            const regimeConfirmed = isMeanReversion
-                ? market.regime !== "volatile"
+            const meanReversion = strategy.id === "rsi_reversion" || strategy.id === "bollinger_reversion";
+            const regimeConfirmed = meanReversion
+                ? market.regime === "ranging"
                 : market.efficiency >= 0.20;
-
             const confidence = calculateConfidence([
-                market.volatilityRatio < 2.5,
+                market.volatilityRatio < 2,
                 regimeConfirmed,
-                momentumConfirmed
+                signal.side === "CALL"
+                    ? market.momentum > 0
+                    : market.momentum < 0
             ]);
 
             if (confidence < MIN_SIGNAL_CONFIDENCE) {

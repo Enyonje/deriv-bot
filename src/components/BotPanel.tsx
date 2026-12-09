@@ -5,9 +5,13 @@ import { useActiveSymbols } from "../hooks/useActiveSymbols";
 import type { useDerivWebSocket } from "../hooks/useDerivWebSocket";
 import { useTradingBot, type AutoMode } from "../hooks/useTradingBot";
 import { useBacktest } from "../hooks/useBacktest";
+import { useCandles } from "../hooks/useCandles";
+import { useUnifiedAnalysis } from "../hooks/useUnifiedAnalysis";
 import { useBackgroundMode } from "../hooks/useBackgroundMode";
 import type { Profile, UnifiedVerdict } from "../agents/unified-analyst";
 import AnalystCard from "./AnalystCard";
+import WorkerCard from "./WorkerCard";
+import { useWorkerBot } from "../hooks/useWorkerBot";
 import type { Phase } from "../strategy/engine";
 import { clearEvidence, evidenceKey } from "../lib/evidenceStore";
 import { breakevenWinRatePct, wilsonLowerPct } from "../strategy/scanner";
@@ -110,20 +114,36 @@ export default function BotPanel({
     symbol,
     blocked = false,
     onRunningChange,
-    verdict,
-    profile,
-    onProfileChange,
+    verdict: verdictProp,
+    profile: profileProp,
+    onProfileChange: onProfileChangeProp,
 }: {
     ws: Ws;
     accountType: "demo" | "real";
     symbol: string;
     blocked?: boolean;
     onRunningChange?: (running: boolean) => void;
-    verdict: UnifiedVerdict;
-    profile: Profile;
-    onProfileChange: (p: Profile) => void;
+    /** Optional: when a parent page already runs the analysis it can pass it in; otherwise this panel runs its own. */
+    verdict?: UnifiedVerdict;
+    profile?: Profile;
+    onProfileChange?: (p: Profile) => void;
 }) {
     const currency = ws.balance?.currency || null;
+
+    const [localProfile, setLocalProfile] = useState<Profile>("strict");
+    const profile = profileProp ?? localProfile;
+    const onProfileChange = onProfileChangeProp ?? setLocalProfile;
+    const ownCandles = useCandles({
+        status: ws.status,
+        symbol,
+        granularity: 60,
+        enabled: !verdictProp,
+        liveTick: ws.tick,
+        send: ws.send,
+        addMessageListener: ws.addMessageListener,
+    });
+    const ownVerdict = useUnifiedAnalysis({ symbol, ticks: ws.priceHistory, candles: ownCandles.candles, profile });
+    const verdict = verdictProp ?? ownVerdict;
 
     const { snapshot, start, stop } = useTradingBot({
         status: ws.status,
@@ -136,6 +156,7 @@ export default function BotPanel({
     });
 
     const backtester = useBacktest({ status: ws.status, send: ws.send, addMessageListener: ws.addMessageListener });
+    const worker = useWorkerBot();
 
     const markets = useActiveSymbols({
         status: ws.status,
@@ -184,6 +205,7 @@ export default function BotPanel({
         ws.status === "connected" &&
         !!currency &&
         !running &&
+        !worker.active &&
         !blocked;
 
     useEffect(() => {
@@ -242,35 +264,48 @@ export default function BotPanel({
         };
     };
 
+    /** Auto-select settings and the markets to watch, built from the form. */
+    function buildAutoMode(): AutoMode {
+        const scan = parseScan();
+        const group = universeGroups.find((g) => g.market === universeKey);
+        const symbols = (group?.items ?? [])
+            .slice(0, Number.isFinite(scan.maxSymbols) ? scan.maxSymbols : 0)
+            .map((s) => s.symbol);
+        return { scan, symbols };
+    }
+
     function handleStart() {
         setNotice(null);
         setErrors([]);
 
         const parsed = parseSettings();
+        const mode = auto ? buildAutoMode() : undefined;
 
-        let mode: AutoMode | undefined;
+        // start() may be synchronous or async depending on the hook version; handle both.
+        void Promise.resolve(start(parsed, mode)).then(setErrors);
+    }
 
-        if (auto) {
-            const scan = parseScan();
-
-            const group = universeGroups.find(
-                (g) => g.market === universeKey
-            );
-
-            const symbols = (group?.items ?? [])
-                .slice(
-                    0,
-                    Number.isFinite(scan.maxSymbols) ? scan.maxSymbols : 0
-                )
-                .map((s) => s.symbol);
-
-            mode = {
-                scan,
-                symbols,
-            };
+    async function handleStartWorker() {
+        setNotice(null);
+        setErrors([]);
+        if (!auto) {
+            setErrors(["Turn on auto-select (multi-market) first. The background bot runs the adaptive scanner."]);
+            return;
         }
+        const mode = buildAutoMode();
+        setErrors(
+            await worker.start({
+                settings: parseSettings(),
+                scan: mode.scan,
+                symbols: mode.symbols,
+                currency: currency ?? "",
+                acknowledgedReal: accountType === "real",
+            }),
+        );
+    }
 
-        setErrors(start(parsed, mode));
+    async function handleStopWorker() {
+        setErrors(await worker.stop());
     }
 
     function handleResetEvidence() {
@@ -627,11 +662,34 @@ export default function BotPanel({
             </div>
 
             <p className="mt-2 text-xs text-slate-500">
-                The bot runs in this browser tab. Keep it open while trading.
+                The browser bot runs in this tab; keep it open, or use the background bot below.
                 A trade already placed always settles on Deriv.
                 Single-market mode uses tick contracts, which some markets don't offer;
                 it halts after repeated rejections.
             </p>
+
+            <WorkerCard
+                status={worker.status}
+                loaded={worker.loaded}
+                busy={worker.busy}
+                error={worker.error}
+                active={worker.active}
+                startBlockedReason={
+                    running
+                        ? "Stop the browser bot first. Two bots on one account would double-trade."
+                        : !auto
+                            ? "Turn on auto-select (multi-market) above to use the background bot."
+                            : !adaptiveOn
+                                ? "Switch on adaptive mode: the background bot needs it."
+                                : !currency
+                                    ? "Waiting for your account currency from Deriv."
+                                    : blocked
+                                        ? "Trading is not authorized yet (connect and acknowledge any real-account warning)."
+                                        : null
+                }
+                onStart={handleStartWorker}
+                onStop={handleStopWorker}
+            />
 
             <dl className="mt-6 grid grid-cols-2 sm:grid-cols-4 gap-3 text-sm">
 

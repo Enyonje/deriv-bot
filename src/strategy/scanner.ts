@@ -68,9 +68,7 @@ export interface Candidate {
     reason: string;
     call: Quote | null;
     put: Quote | null;
-    /** Strategy identity is carried through execution so its settled outcome updates that strategy. */
-    strategyId?: string;
-    /** Adaptive mode: which strategy produced the signal and how much evidence backs it. */
+    /** Adaptive mode: which strategy produced the signal and how much paper evidence backs it. */
     strategyLabel?: string;
     lowerPct?: number | null;
     sample?: number;
@@ -219,7 +217,7 @@ export function pickBestEdge(candidates: Candidate[], maxMarginPct: number, requ
         r.expectedValue !== null &&
         Number.isFinite(r.expectedValue) &&
         (requireEvidence ? r.edge > 0 : r.edge >= 0) &&
-        r.expectedValue >= (r.c.side === "CALL" ? r.c.call?.askPrice ?? Infinity : r.c.put?.askPrice ?? Infinity) * 0.02; // Require at least 2% expected return on stake, not merely break-even.
+        r.expectedValue >= 0; // Strict non-negative Expected Value gate
 
     const ok = rows
         .filter(qualifies)
@@ -233,7 +231,7 @@ export function pickBestEdge(candidates: Candidate[], maxMarginPct: number, requ
 
     if (best) {
         const label = best.c.strategyLabel ? ` via ${best.c.strategyLabel}` : "";
-        const evText = best.expectedValue !== null ? ` (EV: ${best.expectedValue >= 0 ? "+" : ""}${best.expectedValue.toFixed(2)}; minimum +2% of stake)` : "";
+        const evText = best.expectedValue !== null ? ` (EV: ${best.expectedValue >= 0 ? "+" : ""}${best.expectedValue.toFixed(2)})` : "";
         return {
             chosen: best.c,
             marginPct: best.margin,
@@ -245,21 +243,15 @@ export function pickBestEdge(candidates: Candidate[], maxMarginPct: number, requ
     }
 
     const why = rows.map((r) => {
-        if (!r.c.call || !r.c.put) return `${r.c.symbol} missing ${!r.c.call && !r.c.put ? "CALL and PUT" : !r.c.call ? "CALL" : "PUT"} quote`;
-        if (r.margin === null || r.breakeven === null) return `${r.c.symbol} invalid quote/margin data`;
-        if (r.margin > maxMarginPct) return `${r.c.symbol} margin ${r.margin.toFixed(1)}% exceeds ${maxMarginPct}% cap`;
-        if (r.edge === null) return `${r.c.symbol} evidence edge unavailable`;
-        if (r.edge <= 0) return `${r.c.symbol} cautious edge ${r.edge.toFixed(1)}pp is not positive`;
-        if (r.expectedValue === null) return `${r.c.symbol} expected value unavailable`;
-        const stake = r.c.side === "CALL" ? r.c.call.askPrice : r.c.put.askPrice;
-        if (r.expectedValue < 0) return `${r.c.symbol} negative EV ${r.expectedValue.toFixed(3)}`;
-        if (r.expectedValue < stake * 0.02) return `${r.c.symbol} EV ${r.expectedValue.toFixed(3)} below 2% stake threshold (${(stake * 0.02).toFixed(3)})`;
-        return `${r.c.symbol} failed final selection gate`;
+        if (r.margin === null || r.breakeven === null) return `${r.c.symbol} no price`;
+        if (r.margin > maxMarginPct) return `${r.c.symbol} margin ${r.margin.toFixed(1)}% above cap`;
+        if (r.expectedValue !== null && r.expectedValue < 0) return `${r.c.symbol} negative EV (${r.expectedValue.toFixed(2)})`;
+        return `${r.c.symbol} edge ${r.edge === null ? "n/a" : r.edge.toFixed(1)}`;
     });
 
     return {
         chosen: null,
         marginPct: null,
-        summary: `No trade: ${why.join("; ") || "no fresh candidates reached quote selection"}.`,
+        summary: `No trade: ${why.join(", ") || "nothing to compare"}.`,
     };
 }

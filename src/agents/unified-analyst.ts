@@ -17,11 +17,11 @@ import {
 /**
  * One brain for both halves of the app.
  *
- *  - Market analysis (regime, EMAs, RSI, Bollinger) proposes the context.
- *  - Strategy signals propose the trade.
- *  - Candle context (higher-timeframe trend, MACD, ATR, support/resistance, candle pattern) confirms or vetoes.
- *  - The StrategyLedger (real/paper results) feeds back: a strategy that has demonstrably no edge is vetoed,
- *    and a proven one earns a small score bonus.
+ * - Market analysis (regime, EMAs, RSI, Bollinger) proposes the context.
+ * - Strategy signals propose the trade.
+ * - Candle context (higher-timeframe trend, MACD, ATR, support/resistance, candle pattern) confirms or vetoes.
+ * - The StrategyLedger (real/paper results) feeds back: a strategy that has demonstrably no edge is vetoed,
+ *   and a proven one earns a small score bonus.
  *
  * `score` is a ranking score, NOT a probability of winning.
  */
@@ -134,6 +134,17 @@ export interface UnifiedVerdict {
   profile: Profile;
 }
 
+function resolveTimestamp(input: Pick<UnifiedInput, "candles" | "now">): number {
+  if (typeof input.now === "number" && Number.isFinite(input.now)) {
+    return input.now;
+  }
+  const lastCandle = input.candles?.[input.candles.length - 1] as
+    | (Candle & { time?: number; epoch?: number })
+    | undefined;
+  const rawSec = lastCandle?.epoch ?? lastCandle?.time ?? 0;
+  return Number.isFinite(rawSec) && rawSec > 0 ? Number(rawSec) * 1000 : 0;
+}
+
 export function buildContext(candles: Candle[] | undefined): CandleContext {
   const list = candles ?? [];
   const empty: CandleContext = {
@@ -232,7 +243,11 @@ export function analyseUnified(input: UnifiedInput): UnifiedVerdict {
   const profile = input.profile ?? "strict";
   const minScore = PROFILE_MIN_SCORE[profile];
   const breakeven = input.breakevenPct ?? DEFAULT_BREAKEVEN_PCT;
-  const analysis = analyseMarket({ symbol: input.symbol, prices: input.ticks.slice(-200), timestamp: input.now ?? Date.now() });
+  const analysis = analyseMarket({
+    symbol: input.symbol,
+    prices: input.ticks.slice(-200),
+    timestamp: resolveTimestamp(input),
+  });
   const context = buildContext(input.candles);
   const base = { symbol: input.symbol, minScore, analysis, context, profile };
 
@@ -333,7 +348,11 @@ export interface SideAssessment {
  */
 export function assessSide(input: Omit<UnifiedInput, "ledger" | "profile">, side: TradeSide): SideAssessment {
   const context = buildContext(input.candles);
-  const analysis = analyseMarket({ symbol: input.symbol, prices: input.ticks.slice(-200), timestamp: input.now ?? Date.now() });
+  const analysis = analyseMarket({
+    symbol: input.symbol,
+    prices: input.ticks.slice(-200),
+    timestamp: resolveTimestamp(input),
+  });
   if (analysis.regime === "volatile") return { allow: false, reason: "analyst: volatility spike" };
   if (!context.ready) return { allow: true, reason: "analyst: no candle context yet, not filtering" };
 

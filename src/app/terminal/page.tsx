@@ -2,7 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import BotPanel from "../../components/BotPanel";
-import LiveMarketPanel from "../../components/LiveMarketChart";
+import LiveMarketPanel from "../../components/LiveMarketPanel";
 import { useCandles } from "../../hooks/useCandles";
 import { useUnifiedAnalysis } from "../../hooks/useUnifiedAnalysis";
 import type { Profile } from "../../agents/unified-analyst";

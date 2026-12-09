@@ -108,8 +108,8 @@ export const DEFAULT_SCAN_SETTINGS: ScanSettings = {
     maxMarginPct: 5.0, // Tighter institutional house margin cap
     collectSeconds: 3,
     signalMaxAgeSeconds: 10,
-    targetWinRatePct: 80,
-    minSampleTrades: 100,
+    targetWinRatePct: 70,
+    minSampleTrades: 20,
     adaptive: true,
     requireEvidence: true,
     minShadowTrades: 100,
@@ -134,8 +134,8 @@ export function validateScanSettings(s: ScanSettings): string[] {
     if (s.collectSeconds < 0 || s.collectSeconds > 30) errors.push("Comparison window must be between 0 and 30 seconds.");
     if (s.signalMaxAgeSeconds < 1) errors.push("Signal max age must be at least 1 second.");
     if (s.targetWinRatePct <= 0 || s.targetWinRatePct >= 100) errors.push("Target win rate must be between 0 and 100.");
-    if (!isInt(s.minSampleTrades) || s.minSampleTrades < 100) errors.push("Minimum settled-trade sample must be at least 100.");
-    if (!isInt(s.minShadowTrades) || s.minShadowTrades < 100) errors.push("Paper trades needed must be at least 100.");
+    if (!isInt(s.minSampleTrades) || s.minSampleTrades < 5) errors.push("Minimum sample must be a whole number of at least 5 trades.");
+    if (!isInt(s.minShadowTrades) || s.minShadowTrades < 5) errors.push("Paper trades needed must be a whole number of at least 5.");
     if (s.confidencePct <= 50 || s.confidencePct >= 100) errors.push("Confidence must be above 50 and below 100.");
     if (s.breakevenPct <= 0 || s.breakevenPct >= 100) errors.push("Assumed break-even must be between 0 and 100.");
     if (!isInt(s.shadowWindow) || s.shadowWindow < s.minShadowTrades || s.shadowWindow > 2000) {

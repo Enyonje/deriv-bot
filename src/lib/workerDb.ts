@@ -1,63 +1,156 @@
-import { Pool } from 'pg';
+import { Pool } from "pg";
+import type { BotSettings, ScanSettings } from "../strategy/settings";
+import { encryptWorkerValue } from "./workerCrypto";
+import { EMPTY_WORKER_STATUS, WORKER_ONLINE_WINDOW_SEC, type WorkerStatus } from "./workerTypes";
 
-declare global {
-  // Reuse the pool across Next.js development reloads / serverless module reuse.
-  var __derivWorkerPool: Pool | undefined;
-  var __derivWorkerSchemaReady: Promise<void> | undefined;
+/** Server-side only. Talks to the same database the background worker polls. */
+
+export interface WorkerAccount {
+    appId: string;
+    pat: string;
+    accountId: string;
+    symbol: string;
+    accountType: "demo" | "real";
 }
 
-export function workerDb(): Pool {
-  if (!process.env.DATABASE_URL) throw new Error('DATABASE_URL is not configured. Add your Neon connection string to the Vercel environment.');
-  if (!global.__derivWorkerPool) {
-    global.__derivWorkerPool = new Pool({
-      connectionString: process.env.DATABASE_URL,
-      ssl: process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false },
-      max: 3,
-      connectionTimeoutMillis: 10000,
-      idleTimeoutMillis: 30000,
-    });
-  }
-  return global.__derivWorkerPool;
+export interface WorkerRunConfig {
+    settings: BotSettings;
+    scan: ScanSettings;
+    symbols: string[];
+    currency: string;
 }
 
-/** Ensure the Neon schema exists even when the local worker has not started yet. */
-export async function ensureWorkerSchema(db = workerDb()): Promise<void> {
-  if (!global.__derivWorkerSchemaReady) {
-    global.__derivWorkerSchemaReady = db.query(`
-      CREATE TABLE IF NOT EXISTS bot_runtime (
-        id SMALLINT PRIMARY KEY DEFAULT 1 CHECK (id = 1),
-        desired_running BOOLEAN NOT NULL DEFAULT FALSE,
-        status TEXT NOT NULL DEFAULT 'stopped',
-        account_ciphertext TEXT,
-        config JSONB,
-        snapshot JSONB NOT NULL DEFAULT '{}'::jsonb,
-        shadow_state JSONB NOT NULL DEFAULT '{}'::jsonb,
-        logs JSONB NOT NULL DEFAULT '[]'::jsonb,
-        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-        worker_heartbeat_at TIMESTAMPTZ
-      );
-      ALTER TABLE bot_runtime ADD COLUMN IF NOT EXISTS worker_heartbeat_at TIMESTAMPTZ;
-      CREATE TABLE IF NOT EXISTS bot_trades (
-        id BIGSERIAL PRIMARY KEY,
-        trade_key TEXT NOT NULL UNIQUE,
-        contract_id TEXT,
-        symbol TEXT NOT NULL,
-        strategy_id TEXT,
-        side TEXT NOT NULL,
-        stake NUMERIC(18,8) NOT NULL,
-        profit NUMERIC(18,8),
-        result TEXT NOT NULL,
-        opened_at TIMESTAMPTZ,
-        settled_at TIMESTAMPTZ,
-        payload JSONB NOT NULL DEFAULT '{}'::jsonb,
-        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-      );
-      CREATE INDEX IF NOT EXISTS bot_trades_settled_at_idx ON bot_trades(settled_at DESC);
-      INSERT INTO bot_runtime(id) VALUES(1) ON CONFLICT(id) DO NOTHING;
-    `).then(() => undefined).catch((error) => {
-      global.__derivWorkerSchemaReady = undefined;
-      throw error;
-    });
-  }
-  await global.__derivWorkerSchemaReady;
+export type CommandResult = { ok: true } | { ok: false; code: number; error: string };
+
+const MISSING_TABLE = "42P01";
+
+export function workerConfigured(): boolean {
+    const url = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
+    return Boolean(url) && (process.env.WORKER_ENCRYPTION_KEY?.length ?? 0) >= 32;
+}
+
+let pool: Pool | null = null;
+function getPool(): Pool {
+    if (!pool) {
+        pool = new Pool({
+            connectionString: process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL,
+            ssl: process.env.PGSSLMODE === "disable" ? false : { rejectUnauthorized: false },
+            max: 2,
+            idleTimeoutMillis: 10_000,
+            connectionTimeoutMillis: 15_000,
+        });
+        pool.on("error", (err) => console.error("[worker-db] pool error:", err.message));
+    }
+    return pool;
+}
+
+function isMissingTable(err: unknown): boolean {
+    return typeof err === "object" && err !== null && (err as { code?: string }).code === MISSING_TABLE;
+}
+
+const NOT_INITIALISED: CommandResult = {
+    ok: false,
+    code: 503,
+    error: "The background worker has not initialised its database yet. Start the worker once (npm run worker), then try again.",
+};
+
+/** Queues a start command. Refuses if the worker is offline or the single slot is taken. */
+export async function queueStart(account: WorkerAccount, config: WorkerRunConfig): Promise<CommandResult> {
+    const client = await getPool().connect();
+    try {
+        await client.query("BEGIN");
+        await client.query("INSERT INTO bot_runtime(id) VALUES(1) ON CONFLICT(id) DO NOTHING");
+        const { rows } = await client.query(
+            `SELECT desired_running, account_id,
+                    EXTRACT(EPOCH FROM (NOW() - worker_heartbeat_at)) AS heartbeat_age
+             FROM bot_runtime WHERE id=1 FOR UPDATE`,
+        );
+        const row = rows[0];
+        const age = row?.heartbeat_age === null || row?.heartbeat_age === undefined ? null : Number(row.heartbeat_age);
+
+        if (age === null || age > WORKER_ONLINE_WINDOW_SEC) {
+            await client.query("ROLLBACK");
+            return { ok: false, code: 503, error: "The background worker is offline. Start it on your server, then try again." };
+        }
+        if (row.desired_running) {
+            await client.query("ROLLBACK");
+            return {
+                ok: false,
+                code: 409,
+                error: row.account_id === account.accountId ? "A background bot is already running for this account." : "The background worker is busy with another account.",
+            };
+        }
+
+        // A fresh snapshot and log so the dashboard never shows a previous session's numbers.
+        await client.query(
+            `UPDATE bot_runtime
+             SET desired_running=true, status='starting',
+                 account_ciphertext=$1, account_id=$2, account_type=$3, config=$4::jsonb,
+                 snapshot='{"phase":"stopped","trades":[]}'::jsonb, logs='[]'::jsonb,
+                 updated_at=NOW()
+             WHERE id=1`,
+            [encryptWorkerValue(account), account.accountId, account.accountType, JSON.stringify(config)],
+        );
+        await client.query("COMMIT");
+        return { ok: true };
+    } catch (err) {
+        await client.query("ROLLBACK").catch(() => undefined);
+        if (isMissingTable(err)) return NOT_INITIALISED;
+        throw err;
+    } finally {
+        client.release();
+    }
+}
+
+/** Queues a stop. The worker settles any open contract first, then disconnects. */
+export async function queueStop(accountId: string): Promise<CommandResult> {
+    try {
+        const res = await getPool().query(
+            `UPDATE bot_runtime
+             SET desired_running=false, account_ciphertext=NULL, updated_at=NOW()
+             WHERE id=1 AND (account_id IS NULL OR account_id=$1)`,
+            [accountId],
+        );
+        if (res.rowCount === 0) return { ok: false, code: 409, error: "The background worker belongs to a different account." };
+        return { ok: true };
+    } catch (err) {
+        if (isMissingTable(err)) return NOT_INITIALISED;
+        throw err;
+    }
+}
+
+export async function readWorkerStatus(accountId: string): Promise<WorkerStatus> {
+    if (!workerConfigured()) return { ...EMPTY_WORKER_STATUS };
+    try {
+        const { rows } = await getPool().query(
+            `SELECT desired_running, status, account_id, snapshot, logs, updated_at,
+                    EXTRACT(EPOCH FROM (NOW() - worker_heartbeat_at)) AS heartbeat_age
+             FROM bot_runtime WHERE id=1`,
+        );
+        const row = rows[0];
+        if (!row) return { ...EMPTY_WORKER_STATUS, configured: true, initialised: true, status: "stopped" };
+
+        const age = row.heartbeat_age === null || row.heartbeat_age === undefined ? null : Number(row.heartbeat_age);
+        const mine = !row.account_id || row.account_id === accountId;
+        const snap = (row.snapshot ?? {}) as Record<string, any>;
+        return {
+            configured: true,
+            initialised: true,
+            workerOnline: age !== null && age <= WORKER_ONLINE_WINDOW_SEC,
+            heartbeatAgeSec: age === null ? null : Math.round(age),
+            desiredRunning: Boolean(row.desired_running),
+            status: String(row.status ?? "stopped"),
+            mine,
+            busyOther: !mine && Boolean(row.desired_running),
+            phase: mine ? String(snap.phase ?? "stopped") : "stopped",
+            haltReason: mine && typeof snap.haltReason === "string" ? snap.haltReason : null,
+            stats: mine && snap.stats ? snap.stats : null,
+            trades: mine && Array.isArray(snap.trades) ? snap.trades.slice(-15) : [],
+            logs: mine && Array.isArray(row.logs) ? (row.logs as string[]).slice(-30) : [],
+            updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,
+        };
+    } catch (err) {
+        if (isMissingTable(err)) return { ...EMPTY_WORKER_STATUS, configured: true };
+        throw err;
+    }
 }

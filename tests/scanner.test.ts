@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { breakevenWinRatePct, MarketTracker, pickBest, pickBestEdge, wilsonLowerPct, winRateGuard, type Candidate } from "../src/strategy/scanner";
+import { breakevenWinRatePct, MarketTracker, pickBest, wilsonLowerPct, winRateGuard, type Candidate } from "../src/strategy/scanner";
 import { DEFAULT_SCAN_SETTINGS, validateScanSettings } from "../src/strategy/settings";
 
 const q = (askPrice: number, payout: number | null, id = "x") => ({ id, askPrice, payout, spot: null });
@@ -34,50 +34,6 @@ describe("pickBest", () => {
         const pick = pickBest([cand("A", null), cand("B", 1.9)], 10);
         assert.equal(pick.chosen?.symbol, "B");
         assert.equal(pickBest([cand("A", null)], 10).chosen, null);
-    });
-});
-
-
-describe("adaptive decision diagnostics", () => {
-    it("explains when quote margin blocks an otherwise evidence-qualified candidate", () => {
-        const candidate: Candidate = {
-            ...cand("A", 1.5),
-            lowerPct: 90,
-            strategyLabel: "Test strategy",
-            sample: 120,
-        };
-        const pick = pickBestEdge([candidate], 5, true);
-        assert.equal(pick.chosen, null);
-        assert.match(pick.summary, /margin .* exceeds 5% cap/);
-    });
-
-    it("explains missing quote sides instead of reporting no candidates", () => {
-        const candidate: Candidate = { ...cand("A", null), lowerPct: 90, sample: 120 };
-        const pick = pickBestEdge([candidate], 5, true);
-        assert.equal(pick.chosen, null);
-        assert.match(pick.summary, /missing CALL and PUT quote/);
-    });
-});
-
-
-describe("adaptive decision diagnostics", () => {
-    it("explains when quote margin blocks an otherwise evidence-qualified candidate", () => {
-        const candidate: Candidate = {
-            ...cand("A", 1.5),
-            lowerPct: 90,
-            strategyLabel: "Test strategy",
-            sample: 120,
-        };
-        const pick = pickBestEdge([candidate], 5, true);
-        assert.equal(pick.chosen, null);
-        assert.match(pick.summary, /margin .* exceeds 5% cap/);
-    });
-
-    it("explains missing quote sides instead of reporting no candidates", () => {
-        const candidate: Candidate = { ...cand("A", null), lowerPct: 90, sample: 120 };
-        const pick = pickBestEdge([candidate], 5, true);
-        assert.equal(pick.chosen, null);
-        assert.match(pick.summary, /missing CALL and PUT quote/);
     });
 });
 

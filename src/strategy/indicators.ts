@@ -22,8 +22,8 @@ function validatePeriod(period: number): void {
 }
 
 function validatePrice(price: number): void {
-    if (!Number.isFinite(price)) {
-        throw new Error("Indicator input must be a finite number");
+    if (!Number.isFinite(price) || price <= 0) {
+        throw new Error("Price must be a positive finite number");
     }
 }
 
