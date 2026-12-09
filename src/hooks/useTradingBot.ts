@@ -66,51 +66,80 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
         if (was !== "connected" && status === "connected") engine.onConnectionRestored();
     }, [status]);
 
+    /** Clears saved browser shadow-trading evidence so updated strategy logic starts fresh. */
+    const resetEvidence = useCallback((settings: BotSettings, scan: ScanSettings) => {
+        if (typeof window === "undefined") return;
+        const key = evidenceKey(settings, scan);
+        window.localStorage.removeItem(key);
+        log("Cleared saved strategy evidence cache.");
+    }, [log]);
+
     /** Returns a list of problems; empty means the bot started. */
     const start = useCallback(
-        async (settings: BotSettings, auto?: AutoMode): Promise<string[]> => {
+        async (settings: BotSettings, auto?: AutoMode, options?: { freshEvidence?: boolean }): Promise<string[]> => {
             const errors = [...validateSettings(settings), ...(auto ? validateScanSettings(auto.scan) : [])];
             if (!auto) errors.push("Enable the adaptive multi-market scanner. Legacy EMA/RSI auto-trading is disabled.");
             if (auto && (!auto.scan.adaptive || !auto.scan.requireEvidence)) errors.push("Adaptive statistical evidence gates must remain enabled.");
             if (auto && auto.symbols.length === 0) errors.push("No tradable markets were found in that category.");
+            if (status !== "connected") errors.push("Connect to Deriv WebSocket before starting the bot.");
             if (errors.length) return errors;
-            // Both local engines require a non-null account currency. Narrow it before
-            // constructing ScanEngine/TradingEngine and before sending remote settings.
+
             if (!currency) return ["Waiting for the account currency from Deriv. Try again in a moment."];
+
             if (remoteMode) {
-                if (status !== "connected") return ["Connect to Deriv first."];
                 try {
                     setRemoteError(null);
                     const response = await fetch("/api/worker", {
-                        method: "POST", headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ settings, scan: auto?.scan, symbols: auto?.symbols, currency }),
+                        method: "POST",
+                        headers: { "Content-Type": "application/json" },
+                        body: JSON.stringify({
+                            settings,
+                            scan: auto?.scan,
+                            symbols: auto?.symbols,
+                            currency,
+                            freshEvidence: options?.freshEvidence ?? false,
+                        }),
                     });
                     const data = await response.json();
                     if (!response.ok) return [data.error || "Could not start the Render background worker."];
-                    setSnapshot((current) => ({ ...current, phase: "warming_up", haltReason: null, decision: "Render background worker is starting." }));
+                    setSnapshot((current) => ({
+                        ...current,
+                        phase: "warming_up",
+                        haltReason: null,
+                        decision: "Render background worker is starting.",
+                    }));
                     return [];
                 } catch (error) {
                     return [error instanceof Error ? error.message : "Render background worker unavailable."];
                 }
             }
+
             if (engineRef.current?.isActive) return ["The bot is already running."];
 
             const base = { settings, currency, send, log, onChange: setSnapshot };
             let engine: BotEngine;
+
             if (auto) {
-                // Adaptive mode keeps its paper-trading record in this browser, per strategy settings and duration.
                 const key = evidenceKey(settings, auto.scan);
+                if (options?.freshEvidence && typeof window !== "undefined") {
+                    window.localStorage.removeItem(key);
+                }
+
                 engine = new ScanEngine({
                     ...base,
                     scan: auto.scan,
                     symbols: auto.symbols,
                     ...(auto.scan.adaptive
-                        ? { shadowState: loadEvidence(key), onShadowSave: (state: ShadowState) => saveEvidence(key, state) }
+                        ? {
+                            shadowState: loadEvidence(key),
+                            onShadowSave: (state: ShadowState) => saveEvidence(key, state),
+                        }
                         : {}),
                 });
             } else {
                 engine = new TradingEngine({ ...base, symbol });
             }
+
             engineRef.current = engine;
             setSnapshot(EMPTY_SNAPSHOT);
             engine.start();
@@ -121,14 +150,16 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
 
     const stop = useCallback(() => {
         if (remoteMode) {
-            void fetch("/api/worker", { method: "DELETE" }).then(async (response) => {
-                const data = await response.json().catch(() => ({}));
-                if (!response.ok) setRemoteError(data.error || "Could not stop the local worker.");
-            }).catch((error) => setRemoteError(error instanceof Error ? error.message : "Worker unavailable."));
+            void fetch("/api/worker", { method: "DELETE" })
+                .then(async (response) => {
+                    const data = await response.json().catch(() => ({}));
+                    if (!response.ok) setRemoteError(data.error || "Could not stop the remote worker.");
+                })
+                .catch((error) => setRemoteError(error instanceof Error ? error.message : "Worker unavailable."));
             return;
         }
         engineRef.current?.stop();
     }, [remoteMode]);
 
-    return { snapshot, start, stop, remoteError };
+    return { snapshot, start, stop, resetEvidence, remoteError };
 }
