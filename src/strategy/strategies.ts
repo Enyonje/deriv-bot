@@ -257,14 +257,14 @@ class MarketAnalyzer {
  * Strategy 1:
  * Adaptive EMA + RSI.
  *
- * Only accepts momentum signals aligned with
- * the broader market direction.
+ * Only accepts momentum signals aligned with the broader market direction.
+ * Unlike event-only strategies, this emits while the alignment remains valid so
+ * a signal that appeared before its paper evidence qualified can be refreshed.
+ * ShadowBook still permits only one outstanding paper trade per strategy/market.
  */
 class EmaRsiPool implements PoolStrategy {
     readonly id = "ema_rsi" as const;
     private readonly rsi: Rsi;
-    private lastSignalSide: Side | null = null;
-
     constructor(private readonly params: StrategyParams) {
         this.rsi = new Rsi(params.rsiPeriod);
     }
@@ -274,16 +274,11 @@ class EmaRsiPool implements PoolStrategy {
         if (rsi === null || market.volatilityRatio > 2) return null;
 
         if (market.regime === "bullish" && market.emaFast > market.emaSlow && market.momentum > 0 && rsi > 50 && rsi <= this.params.rsiOverbought) {
-            if (this.lastSignalSide === "CALL") return null;
-            this.lastSignalSide = "CALL";
             return { side: "CALL", reason: `Trend-confirmed EMA/RSI bullish alignment (RSI ${rsi.toFixed(1)})` };
         }
         if (market.regime === "bearish" && market.emaFast < market.emaSlow && market.momentum < 0 && rsi < 50 && rsi >= this.params.rsiOversold) {
-            if (this.lastSignalSide === "PUT") return null;
-            this.lastSignalSide = "PUT";
             return { side: "PUT", reason: `Trend-confirmed EMA/RSI bearish alignment (RSI ${rsi.toFixed(1)})` };
         }
-        if (market.regime === "ranging" || market.regime === "unknown") this.lastSignalSide = null;
         return null;
     }
 }
