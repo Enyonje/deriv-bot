@@ -26,7 +26,7 @@ interface RuntimeConfig {
 // Use the pooled Neon URL for normal queries and a direct URL for the
 // session-level advisory lock. Both may fall back to DATABASE_URL.
 const workerDatabaseUrl = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
-const workerLockDatabaseUrl = process.env.WORKER_LOCK_DATABASE_URL || process.env.DATABASE_URL;
+const workerLockDatabaseUrl = process.env.WORKER_LOCK_DATABASE_URL;
 const sslConfig = process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false };
 
 const configuredHealthPort = Number.parseInt(process.env.PORT || '', 10);
@@ -73,12 +73,21 @@ let lastShadow: ShadowState | null = null;
 let lastCommand = '';
 let lockClient: Client | null = null;
 let hasWorkerLock = false;
+let workerReady = false;
 
-const healthServer = createServer((_req, res) => {
-  res.writeHead(200, { 'Content-Type': 'application/json' });
+const healthServer = createServer((req, res) => {
+  const ready = workerReady && hasWorkerLock;
+  const path = new URL(req.url || '/', 'http://localhost').pathname;
+  const isReadinessProbe = path === '/readyz';
+  const ok = isReadinessProbe ? ready : true;
+  res.writeHead(isReadinessProbe && !ready ? 503 : 200, {
+    'Content-Type': 'application/json',
+    'Cache-Control': 'no-store',
+  });
   res.end(
     JSON.stringify({
-      ok: true,
+      ok,
+      ready,
       status: String((snapshot as { phase?: unknown }).phase || 'stopped'),
       locked: hasWorkerLock,
     })
@@ -197,14 +206,18 @@ async function initDb() {
       'WORKER_DATABASE_URL (or DATABASE_URL fallback) is required. Configure a reachable Neon connection string in the worker environment.'
     );
   }
-  if (!process.env.WORKER_ENCRYPTION_KEY) {
-    throw new Error('WORKER_ENCRYPTION_KEY is required.');
+  if (!process.env.WORKER_ENCRYPTION_KEY || process.env.WORKER_ENCRYPTION_KEY.length < 32) {
+    throw new Error('WORKER_ENCRYPTION_KEY is required and must contain at least 32 characters.');
+  }
+  if (!workerLockDatabaseUrl) {
+    throw new Error('WORKER_LOCK_DATABASE_URL is required and must use the Neon direct/session connection endpoint (not a transaction-pooled URL).');
   }
   const sql = await readFile(new URL('./schema.sql', import.meta.url), 'utf8');
   await queryWithRetry(() => withClient((c) => c.query(sql)));
   await queryWithRetry(() =>
     withClient((c) => c.query('INSERT INTO bot_runtime(id) VALUES(1) ON CONFLICT(id) DO NOTHING'))
   );
+  console.log('[worker] database initialized');
 }
 
 async function closeLockClient(): Promise<void> {
@@ -242,7 +255,7 @@ async function acquireWorkerLock(): Promise<void> {
   if (shuttingDown) return;
   await closeLockClient();
   if (!workerLockDatabaseUrl) {
-    throw new Error('WORKER_LOCK_DATABASE_URL (or DATABASE_URL fallback) is required.');
+    throw new Error('WORKER_LOCK_DATABASE_URL is required and must use the Neon direct/session connection endpoint.');
   }
 
   const client = new Client({
@@ -275,6 +288,7 @@ async function acquireWorkerLock(): Promise<void> {
     }
     lockClient = client;
     hasWorkerLock = true;
+    console.log('[worker] database advisory lock acquired');
   } catch (error) {
     await client.end().catch(() => undefined);
     throw error;
@@ -668,6 +682,7 @@ async function main() {
       )
     )
   );
+  workerReady = true;
   console.log('[worker] background trading worker online; polling durable commands.');
   await pollCommand();
   scheduleNextPoll();
@@ -675,6 +690,7 @@ async function main() {
   async function shutdown() {
     if (shuttingDown) return;
     shuttingDown = true;
+    workerReady = false;
     if (pollTimer) {
       clearTimeout(pollTimer);
       pollTimer = null;

@@ -1,6 +1,6 @@
 import { readAccount } from "@/lib/credentials";
 import { isSameOrigin, jsonError, jsonOk } from "@/lib/http";
-import { queueStop, workerConfigured } from "@/lib/workerDb";
+import { isWorkerDatabaseUnavailable, queueStop, workerConfigured } from "@/lib/workerDb";
 
 /** Asks the worker to stop. It finishes settling any open contract before disconnecting. */
 export async function POST(req: Request) {
@@ -14,7 +14,10 @@ export async function POST(req: Request) {
         if (!result.ok) return jsonError(result.code, result.error);
         return jsonOk({ ok: true });
     } catch (err) {
-        console.error("[worker/stop] failed:", err instanceof Error ? err.message : err);
-        return jsonError(500, "Could not send the stop command.", true);
+        console.error("[worker/stop] failed:", err instanceof Error ? `${err.name} (${(err as NodeJS.ErrnoException).code ?? "no-code"}): ${err.message}` : err);
+        if (isWorkerDatabaseUnavailable(err)) {
+            return jsonError(503, "The web server cannot connect to the worker PostgreSQL database. Check WORKER_DATABASE_URL (or DATABASE_URL).", true);
+        }
+        return jsonError(500, "Could not send the stop command. Check the web deployment logs for [worker/stop].", true);
     }
 }

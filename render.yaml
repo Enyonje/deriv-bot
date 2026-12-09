@@ -1,11 +1,18 @@
+# Deploy this Blueprint from the repository root in Render.
+# Add the secret values in the Render dashboard after creating the service.
 services:
   - type: worker
-    name: deriv-bot-worker
+    name: deriv-bot-background-worker
     runtime: node
     plan: starter
-    buildCommand: npm install
-    startCommand: npm run worker:start
+    buildCommand: npm install --include=dev && npm run worker:check
+    startCommand: npm run worker
+    autoDeploy: true
     envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        sync: false
       - key: WORKER_DATABASE_URL
         sync: false
       - key: WORKER_LOCK_DATABASE_URL
@@ -16,5 +23,3 @@ services:
         value: https://api.derivws.com
       - key: DERIV_ALLOW_REAL
         value: "false"
-      - key: NODE_VERSION
-        value: 22.16.0
