@@ -72,7 +72,7 @@ export function validateSettings(s: BotSettings): string[] {
     // Dynamic Staking & Slippage Validations
     if (s.minStake <= 0) errors.push("Minimum dynamic stake floor must be greater than 0.");
     if (s.maxStake < s.minStake) errors.push("Maximum dynamic stake ceiling cannot be lower than the minimum stake floor.");
-    if (s.maxSlippagePct <= 0 || s.maxSlippagePct > 1.0) errors.push("Max slippage tolerance must be between 0.01% and 1.0%.");
+    if (s.maxSlippagePct <= 0 || s.maxSlippagePct > 1.0) errors.push("Max slippage tolerance must be greater than 0% and up to 1.0%.");
 
     return errors;
 }
