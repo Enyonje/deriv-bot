@@ -142,7 +142,12 @@ export default function BotPanel({
         send: ws.send,
         addMessageListener: ws.addMessageListener,
     });
-    const ownVerdict = useUnifiedAnalysis({ symbol, ticks: ws.priceHistory, candles: ownCandles.candles, profile });
+    const ownVerdict = useUnifiedAnalysis({
+        symbol,
+        ticks: ws.priceHistory,
+        candles: ownCandles.candles,
+        profile,
+    });
     const verdict = verdictProp ?? ownVerdict;
 
     const { snapshot, start, stop } = useTradingBot({
@@ -155,7 +160,11 @@ export default function BotPanel({
         profile,
     });
 
-    const backtester = useBacktest({ status: ws.status, send: ws.send, addMessageListener: ws.addMessageListener });
+    const backtester = useBacktest({
+        status: ws.status,
+        send: ws.send,
+        addMessageListener: ws.addMessageListener,
+    });
     const worker = useWorkerBot();
 
     const markets = useActiveSymbols({
@@ -166,8 +175,6 @@ export default function BotPanel({
     });
 
     const [values, setValues] = useState(() => toStrings(DEFAULT_SETTINGS));
-
-    // Boolean settings must remain booleans, not strings or numbers.
     const [scanValues, setScanValues] = useState(() => toStrings(DEFAULT_SCAN_SETTINGS));
     const [auto, setAuto] = useState(false);
     const [unit, setUnit] = useState<DurationUnit>(DEFAULT_SCAN_SETTINGS.durationUnit);
@@ -212,7 +219,6 @@ export default function BotPanel({
         onRunningChange?.(running);
     }, [running, onRunningChange]);
 
-    // Background operation: wake-lock, tab title, alerts while the tab is hidden.
     const background = useBackgroundMode(
         running,
         `${stats.wins}W/${stats.losses}L ${PHASE[phase].label}`,
@@ -223,7 +229,10 @@ export default function BotPanel({
     useEffect(() => {
         if (settledCount > lastSettled.current) {
             const t = settled[settled.length - 1];
-            background.notify("Trade settled", `${t.side} on ${t.symbol}: ${t.result} ${Math.abs(t.profit ?? 0).toFixed(2)}`);
+            background.notify(
+                "Trade settled",
+                `${t.side} on ${t.symbol}: ${t.result} ${Math.abs(t.profit ?? 0).toFixed(2)}`,
+            );
         }
         lastSettled.current = settledCount;
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -233,7 +242,6 @@ export default function BotPanel({
         // eslint-disable-next-line react-hooks/exhaustive-deps
     }, [haltReason]);
 
-    // Parse numeric settings and preserve boolean settings.
     const parseSettings = (): BotSettings => ({
         ...Object.fromEntries(
             Object.entries(values).map(([key, value]) => [
@@ -241,7 +249,6 @@ export default function BotPanel({
                 value.trim() === "" ? Number.NaN : Number(value),
             ])
         ),
-
         useDynamicStaking: false,
     }) as BotSettings;
 
@@ -264,7 +271,6 @@ export default function BotPanel({
         };
     };
 
-    /** Auto-select settings and the markets to watch, built from the form. */
     function buildAutoMode(): AutoMode {
         const scan = parseScan();
         const group = universeGroups.find((g) => g.market === universeKey);
@@ -281,7 +287,6 @@ export default function BotPanel({
         const parsed = parseSettings();
         const mode = auto ? buildAutoMode() : undefined;
 
-        // start() may be synchronous or async depending on the hook version; handle both.
         void Promise.resolve(start(parsed, mode)).then(setErrors);
     }
 
@@ -332,7 +337,14 @@ export default function BotPanel({
         n === null ? "—" : `${n.toFixed(1)}%`;
 
     const breakeven = breakevenWinRatePct(trades);
-    const targetPct = auto ? Number(scanValues.targetWinRatePct) : null;
+    const parsedScan = auto ? parseScan() : null;
+    const targetPct = parsedScan && Number.isFinite(parsedScan.targetWinRatePct) ? parsedScan.targetWinRatePct : null;
+    const requiredShadowTrades =
+        parsedScan && Number.isFinite(parsedScan.minShadowTrades)
+            ? parsedScan.minShadowTrades
+            : DEFAULT_SCAN_SETTINGS.minShadowTrades;
+
+    const effectiveRequireEvidence = accountType === "real" ? true : evidenceRequired;
 
     return (
         <div className="w-full max-w-4xl bg-white p-6 rounded-2xl shadow-lg border border-slate-200">
@@ -364,6 +376,13 @@ export default function BotPanel({
                 background={{ wakeLock: background.wakeLock, alerts: background.alerts, enableAlerts: background.enableAlerts, running }}
             />
 
+            {running && verdict.verdict === "WAIT" && (
+                <p className="mb-4 rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700">
+                    <strong>Analyst gate:</strong> {verdict.headline}
+                    {verdict.blockers.length > 0 && ` (${verdict.blockers.slice(0, 2).join(" · ")})`}
+                </p>
+            )}
+
             {haltReason && (
                 <p role="alert" className="mb-4 rounded-lg bg-red-50 border border-red-200 p-3 text-sm text-red-700">
                     Bot halted: {haltReason}
@@ -391,7 +410,7 @@ export default function BotPanel({
                             Multi-market auto-select: scan several markets and choose a candidate automatically. The bot itself places trades automatically after you press Start bot.
 
                             <span className="block text-xs text-slate-500">
-                                It compares Deriv's price on each market. It cannot predict which way a market will move.
+                                It compares Deriv&apos;s price on each market. It cannot predict which way a market will move.
                             </span>
                         </span>
 
@@ -496,7 +515,7 @@ export default function BotPanel({
 
                                         <input
                                             type="checkbox"
-                                            checked={accountType === "real" ? true : evidenceRequired}
+                                            checked={effectiveRequireEvidence}
                                             disabled={accountType === "real"}
                                             onChange={(e) => setEvidenceRequired(e.target.checked)}
                                             className="mt-1"
@@ -664,7 +683,7 @@ export default function BotPanel({
             <p className="mt-2 text-xs text-slate-500">
                 The browser bot runs in this tab; keep it open, or use the background bot below.
                 A trade already placed always settles on Deriv.
-                Single-market mode uses tick contracts, which some markets don't offer;
+                Single-market mode uses tick contracts, which some markets don&apos;t offer;
                 it halts after repeated rejections.
             </p>
 
@@ -890,7 +909,7 @@ export default function BotPanel({
                                             {r.status === "qualified"
                                                 ? "Qualified"
                                                 : r.status === "collecting"
-                                                    ? `Collecting evidence (${r.n}/${scanValues.minShadowTrades})`
+                                                    ? `Collecting evidence (${r.n}/${requiredShadowTrades})`
                                                     : "Below break-even"}
                                         </td>
 
