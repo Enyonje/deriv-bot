@@ -50,15 +50,23 @@ export function evaluateStrategies(m: MarketAnalysis): StrategySignal[] {
   const shortMove = lastPrice - recent[0];
   const priorMove = prior[prior.length - 1] - prior[0];
 
+  // Bands scale with the market's own per-tick volatility (fractional), so low-tick-size markets
+  // (forex, commodities) are not locked out by the absolute floors tuned for synthetics.
+  const vol = Math.max(0, m.volatility);
+  const minSpread = Math.min(MIN_EMA_SPREAD_PCT, Math.max(1e-7, vol * 0.5));
+  const maxSpread = Math.max(MAX_EMA_SPREAD_PCT, vol * 12);
+  const maxExtension = Math.max(MAX_PRICE_EXTENSION_PCT, vol * 8);
+  const pullbackBand = Math.max(0.0004, vol * 1.5);
+
   // 1. EMA Spread Band (Must be trending, but NOT parabolically overextended)
   const emaSpreadPct = Math.abs(m.emaFast - m.emaSlow) / m.lastPrice;
-  if (emaSpreadPct < MIN_EMA_SPREAD_PCT || emaSpreadPct > MAX_EMA_SPREAD_PCT) {
+  if (emaSpreadPct < minSpread || emaSpreadPct > maxSpread) {
     return out;
   }
 
   // 2. Price-to-Fast-EMA Extension Check (Prevents buying the top of a spike)
   const distFromFastEmaPct = Math.abs(lastPrice - m.emaFast) / m.lastPrice;
-  if (distFromFastEmaPct > MAX_PRICE_EXTENSION_PCT) {
+  if (distFromFastEmaPct > maxExtension) {
     return out;
   }
 
@@ -93,7 +101,7 @@ export function evaluateStrategies(m: MarketAnalysis): StrategySignal[] {
     notOverextendedUp &&
     paceHealthy
   ) {
-    const spreadBonus = Math.min(8, (emaSpreadPct / MIN_EMA_SPREAD_PCT) * 2);
+    const spreadBonus = Math.min(8, (emaSpreadPct / minSpread) * 2);
     const score = Math.min(88, Math.round(62 + m.trendStrength * 20 + spreadBonus));
     out.push({
       strategyId: "trend_momentum",
@@ -111,7 +119,7 @@ export function evaluateStrategies(m: MarketAnalysis): StrategySignal[] {
     notOverextendedDown &&
     paceHealthy
   ) {
-    const spreadBonus = Math.min(8, (emaSpreadPct / MIN_EMA_SPREAD_PCT) * 2);
+    const spreadBonus = Math.min(8, (emaSpreadPct / minSpread) * 2);
     const score = Math.min(88, Math.round(62 + m.trendStrength * 20 + spreadBonus));
     out.push({
       strategyId: "trend_momentum",
@@ -125,7 +133,7 @@ export function evaluateStrategies(m: MarketAnalysis): StrategySignal[] {
   // STRATEGY 2: EMA Pullback Bounce (Higher win-rate entry after brief dip)
   // =========================================================================
   // Checks if price dipped near/slightly below emaFast in the last 3 ticks and just bounced back above
-  const nearFastEma = Math.abs(lastPrice - m.emaFast) / m.lastPrice <= 0.0004;
+  const nearFastEma = Math.abs(lastPrice - m.emaFast) / m.lastPrice <= pullbackBand;
 
   if (
     m.regime === "bullish" &&

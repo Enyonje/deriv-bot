@@ -58,6 +58,24 @@ describe("unified analyst", () => {
   });
 });
 
+describe("low-volatility markets", () => {
+  it("the analyst can reach a trade verdict on a forex-sized trending market using the shared strategy pool", () => {
+    const { prices, times } = walk(1500, 2, 6e-6, 2e-5);
+    const cb = new CandleBuilder(60);
+    const hist: number[] = [];
+    const used = new Set<string>();
+    let go = 0;
+    for (let i = 0; i < prices.length; i++) {
+      hist.push(prices[i]);
+      cb.push(times[i], prices[i]);
+      if (i < 80) continue;
+      const v = analyseUnified({ symbol: "frxEURUSD", ticks: hist.slice(-200), candles: cb.candles.slice(), profile: "balanced", now: times[i] * 1000 });
+      if (v.verdict !== "WAIT") { go++; used.add(v.strategyId!); }
+    }
+    assert.ok(go > 0, "expected at least one tradable verdict");
+  });
+});
+
 describe("backtest", () => {
   it("never reports an edge on pure random walk", () => {
     let proven = 0;

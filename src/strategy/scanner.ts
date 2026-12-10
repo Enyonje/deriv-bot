@@ -52,6 +52,11 @@ export class MarketTracker {
         return { side, reason: `Tick-confirmed EMA/RSI alignment (${side}; RSI ${rsi.toFixed(1)})`, strength };
     }
 
+    /** Lets the same side fire again after a signal was consumed without a trade (e.g. analyst veto). */
+    resetSignal(): void {
+        this.lastSignalSide = null;
+    }
+
     get ready(): boolean {
         return this.ticks >= this.params.slowPeriod && this.prices.length >= 6;
     }
@@ -208,22 +213,24 @@ export function pickBestEdge(candidates: Candidate[], maxMarginPct: number, requ
         return { c, margin, breakeven, edge, expectedValue: metrics?.expectedValue ?? null };
     });
 
+    // Evidence mode: needs a cautious win rate above the live break-even AND non-negative EV.
+    // Explore mode (requireEvidence = false, demo only): a candidate with NO mature paper evidence (lowerPct null,
+    // the scan engine strips immature samples) is judged on its quote alone. Mature evidence is still honoured:
+    // a negative edge or negative EV blocks the trade.
     const qualifies = (r: (typeof rows)[number]) =>
         r.margin !== null &&
         Number.isFinite(r.margin) &&
         r.margin <= maxMarginPct &&
-        r.edge !== null &&
-        Number.isFinite(r.edge) &&
-        r.expectedValue !== null &&
-        Number.isFinite(r.expectedValue) &&
-        (requireEvidence ? r.edge > 0 : r.edge >= 0) &&
-        r.expectedValue >= 0; // Strict non-negative Expected Value gate
+        (requireEvidence
+            ? r.edge !== null && Number.isFinite(r.edge) && r.edge > 0 &&
+              r.expectedValue !== null && Number.isFinite(r.expectedValue) && r.expectedValue >= 0
+            : r.edge === null || (r.edge >= 0 && r.expectedValue !== null && r.expectedValue >= 0));
 
     const ok = rows
         .filter(qualifies)
         .sort(
             (a, b) =>
-                (b.expectedValue as number) - (a.expectedValue as number) ||
+                (b.expectedValue ?? -Infinity) - (a.expectedValue ?? -Infinity) ||
                 (a.margin as number) - (b.margin as number) ||
                 b.c.strength - a.c.strength
         );
@@ -232,13 +239,15 @@ export function pickBestEdge(candidates: Candidate[], maxMarginPct: number, requ
     if (best) {
         const label = best.c.strategyLabel ? ` via ${best.c.strategyLabel}` : "";
         const evText = best.expectedValue !== null ? ` (EV: ${best.expectedValue >= 0 ? "+" : ""}${best.expectedValue.toFixed(2)})` : "";
+        const evidence =
+            best.c.lowerPct != null && best.breakeven !== null && best.edge !== null
+                ? `cautious win rate ${best.c.lowerPct.toFixed(1)}% vs break-even ${best.breakeven.toFixed(1)}% ` +
+                  `(edge ${best.edge >= 0 ? "+" : ""}${best.edge.toFixed(1)}, margin ${(best.margin as number).toFixed(1)}%)`
+                : `explore mode, no paper evidence required (margin ${(best.margin as number).toFixed(1)}%)`;
         return {
             chosen: best.c,
             marginPct: best.margin,
-            summary:
-                `Chose ${best.c.symbol} ${best.c.side === "CALL" ? "Higher" : "Lower"}${label}: cautious win rate ` +
-                `${(best.c.lowerPct as number).toFixed(1)}% vs break-even ${(best.breakeven as number).toFixed(1)}% ` +
-                `(edge ${(best.edge as number) >= 0 ? "+" : ""}${(best.edge as number).toFixed(1)}, margin ${(best.margin as number).toFixed(1)}%)${evText}.`,
+            summary: `Chose ${best.c.symbol} ${best.c.side === "CALL" ? "Higher" : "Lower"}${label}: ${evidence}${evText}.`,
         };
     }
 

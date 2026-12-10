@@ -1,6 +1,8 @@
 import { analyseMarket, type EnhancedMarketAnalysis } from "./market-intelligence";
 import { evaluateStrategies } from "./strategy-agent";
 import type { StrategySignal, TradeSide } from "./types";
+import { PoolTracker, REVERSION_STRATEGY_IDS } from "../strategy/strategies";
+import { DEFAULT_SETTINGS } from "../strategy/settings";
 import {
   atr,
   candlePattern,
@@ -28,7 +30,10 @@ import {
 
 export type Profile = "strict" | "balanced";
 
-export const PROFILE_MIN_SCORE: Record<Profile, number> = { strict: 78, balanced: 70 };
+export const PROFILE_MIN_SCORE: Record<Profile, number> = { strict: 74, balanced: 68 };
+/** Score given to a scanner-pool signal (it has already passed the pool's own 3-condition confidence check). */
+export const POOL_SIGNAL_SCORE = 72;
+const ROOM_MIN_ATR = 0.3;
 export const MIN_CANDLES_FOR_CONTEXT = 50;
 export const LEDGER_VETO_MIN_TRADES = 20;
 export const DEFAULT_BREAKEVEN_PCT = 55;
@@ -198,7 +203,7 @@ function roomCheck(side: TradeSide, price: number, ctx: CandleContext): Check {
     return { name: "Room to run", pass: true, hard: true, detail: "No nearby swing level in the way." };
   }
   const dist = Math.abs(target - price) / a;
-  const pass = dist >= 0.5;
+  const pass = dist >= ROOM_MIN_ATR;
   return {
     name: "Room to run",
     pass,
@@ -238,6 +243,23 @@ function ledgerCheck(
   };
 }
 
+/**
+ * The scanner's strategies (EMA+RSI, RSI/Bollinger reversion, breakout), replayed over the tick history so
+ * single-market analysis uses exactly the same strategy set as the multi-market scanner. Only signals
+ * emitted on the latest tick count.
+ */
+function poolSignals(symbol: string, ticks: number[]): StrategySignal[] {
+  const pool = new PoolTracker(symbol, DEFAULT_SETTINGS, { includeAgent: false });
+  let latest: ReturnType<PoolTracker["update"]> = [];
+  for (const t of ticks.slice(-200)) latest = pool.update(t);
+  return latest.map((p) => ({
+    strategyId: p.strategyId,
+    side: p.side,
+    confidence: POOL_SIGNAL_SCORE,
+    reason: p.reason,
+  }));
+}
+
 /** Full decision: should the bot trade this market right now, and which way? */
 export function analyseUnified(input: UnifiedInput): UnifiedVerdict {
   const profile = input.profile ?? "strict";
@@ -251,18 +273,26 @@ export function analyseUnified(input: UnifiedInput): UnifiedVerdict {
   const context = buildContext(input.candles);
   const base = { symbol: input.symbol, minScore, analysis, context, profile };
 
-  const tradable = analysis.warnings.length === 0 && (analysis.regime === "bullish" || analysis.regime === "bearish");
+  // Warm-up problems and volatility spikes block everything. A ranging market is NOT blocked outright any
+  // more: reversion strategies trade it, and the trend strategies simply return nothing there.
+  const tradable = analysis.warnings.length === 0 && analysis.regime !== "volatile" && analysis.regime !== "unknown";
   if (!tradable) {
     const why = analysis.warnings[0] ?? analysis.rejectReasons[0] ?? `Regime is ${analysis.regime}.`;
     return { ...base, verdict: "WAIT", score: 0, strategyId: null, headline: `Wait: ${why}`, reasons: [], blockers: [why, ...analysis.rejectReasons.slice(1, 3)], checks: [], signals: [], evidence: null };
   }
 
-  const signals = evaluateStrategies(analysis);
+  const signals = [...evaluateStrategies(analysis), ...poolSignals(input.symbol, input.ticks)].sort((a, b) => b.confidence - a.confidence);
   const top = signals[0];
   if (!top) {
     const why = `${analysis.regime} regime, but no strategy setup is complete yet.`;
     return { ...base, verdict: "WAIT", score: 0, strategyId: null, headline: `Wait: ${why}`, reasons: [], blockers: [why], checks: [{ name: "Regime", pass: true, hard: true, detail: `${analysis.regime}, efficiency ${analysis.trendStrength.toFixed(2)}.` }], signals, evidence: null };
   }
+  const opposing = signals.find((x) => x.side !== top.side && x.confidence >= top.confidence - 5);
+  if (opposing) {
+    const why = `Conflicting strategies (${top.strategyId} ${top.side} vs ${opposing.strategyId} ${opposing.side}); standing down.`;
+    return { ...base, verdict: "WAIT", score: 0, strategyId: null, headline: `Wait: ${why}`, reasons: [], blockers: [why], checks: [], signals, evidence: null };
+  }
+  const reversion = REVERSION_STRATEGY_IDS.has(top.strategyId);
 
   const side = top.side;
   const dir = side === "CALL" ? "up" : "down";
@@ -280,22 +310,27 @@ export function analyseUnified(input: UnifiedInput): UnifiedVerdict {
   } else {
     const htfOk = context.htf === dir;
     const htfOpposite = context.htf === (dir === "up" ? "down" : "up");
-    checks.push({
-      name: "Higher timeframe",
-      pass: profile === "strict" ? htfOk : !htfOpposite,
-      hard: true,
-      detail: `1m EMA20/50 trend is ${context.htf}.`,
-    });
-    score += htfOk ? 6 : htfOpposite ? -12 : -4;
-
     const macdAgrees = context.macdHist !== null && (side === "CALL" ? context.macdHist > 0 : context.macdHist < 0);
-    checks.push({
-      name: "MACD momentum",
-      pass: macdAgrees,
-      hard: profile === "strict",
-      detail: context.macdHist === null ? "MACD unavailable." : `Histogram ${context.macdHist >= 0 ? "+" : ""}${context.macdHist.toPrecision(3)}${context.macdRising ? ", strengthening" : ", fading"}.`,
-    });
-    score += macdAgrees ? (context.macdRising ? 6 : 3) : -8;
+    if (reversion) {
+      // Counter-trend by design: trend and MACD are reported but neither blocks nor scores.
+      checks.push({ name: "Higher timeframe", pass: true, hard: false, detail: `1m EMA20/50 trend is ${context.htf} (reversion trades against it by design).` });
+    } else {
+      checks.push({
+        name: "Higher timeframe",
+        pass: profile === "strict" ? htfOk : !htfOpposite,
+        hard: true,
+        detail: `1m EMA20/50 trend is ${context.htf}.`,
+      });
+      score += htfOk ? 6 : htfOpposite ? -12 : -4;
+
+      checks.push({
+        name: "MACD momentum",
+        pass: macdAgrees,
+        hard: profile === "strict",
+        detail: context.macdHist === null ? "MACD unavailable." : `Histogram ${context.macdHist >= 0 ? "+" : ""}${context.macdHist.toPrecision(3)}${context.macdRising ? ", strengthening" : ", fading"}.`,
+      });
+      score += macdAgrees ? (context.macdRising ? 6 : 3) : -8;
+    }
 
     checks.push(roomCheck(side, analysis.lastPrice, context));
     const room = checks[checks.length - 1];
@@ -346,7 +381,7 @@ export interface SideAssessment {
  * Second opinion for signals produced elsewhere (e.g. the multi-market scanner). It only blocks a trade the
  * analyst has positive evidence against, so reversion strategies still work in ranging markets.
  */
-export function assessSide(input: Omit<UnifiedInput, "ledger" | "profile">, side: TradeSide): SideAssessment {
+export function assessSide(input: Omit<UnifiedInput, "ledger" | "profile">, side: TradeSide, strategyId?: string | null): SideAssessment {
   const context = buildContext(input.candles);
   const analysis = analyseMarket({
     symbol: input.symbol,
@@ -359,7 +394,8 @@ export function assessSide(input: Omit<UnifiedInput, "ledger" | "profile">, side
   const dir = side === "CALL" ? "up" : "down";
   const opp = dir === "up" ? "down" : "up";
   const macdAgainst = context.macdHist !== null && (side === "CALL" ? context.macdHist < 0 : context.macdHist > 0);
-  if (context.htf === opp && macdAgainst) return { allow: false, reason: `analyst: 1m trend and MACD both point ${opp}` };
+  const reversion = strategyId != null && REVERSION_STRATEGY_IDS.has(strategyId);
+  if (!reversion && context.htf === opp && macdAgainst) return { allow: false, reason: `analyst: 1m trend and MACD both point ${opp}` };
 
   const room = roomCheck(side, analysis.lastPrice, context);
   if (!room.pass) return { allow: false, reason: `analyst: ${room.detail}` };

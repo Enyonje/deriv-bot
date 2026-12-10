@@ -118,8 +118,14 @@ describe("adaptive engine", () => {
         assert.equal(h.sent.some((r) => r.buy), false, "negative expected value must block purchase");
     });
 
-    it("explore mode still waits for the minimum number of paper trades", () => {
+    it("explore mode trades on the quote alone while paper evidence is still immature", () => {
         const h = harness({ scan: { requireEvidence: false }, shadow: seed({ "frxXAUUSD|ema_rsi": record(2, 3) }) });
+        for (const p of DOWN_THEN_UP) h.tick(0, p);
+        assert.equal(h.proposals().length, 2);
+    });
+
+    it("evidence mode still waits for the minimum number of paper trades", () => {
+        const h = harness({ shadow: seed({ "frxXAUUSD|ema_rsi": record(2, 3) }) });
         for (const p of DOWN_THEN_UP) h.tick(0, p);
         assert.equal(h.proposals().length, 0);
     });

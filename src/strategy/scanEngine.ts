@@ -89,7 +89,7 @@ export class ScanEngine implements BotEngine {
     /** Per-market tick and candle history for the analyst's second opinion. */
     private readonly books = new Map<string, { ticks: number[]; candles: CandleBuilder }>();
     private readonly candleReqs = new Map<number, string>();
-    private lastBlockLog = -Infinity;
+    private readonly lastBlockLog = new Map<string, number>();
 
     private signals = new Map<string, SignalInfo>();
     private collectStart = 0;
@@ -271,14 +271,17 @@ export class ScanEngine implements BotEngine {
         }
     }
 
-    /** Analyst second opinion: only blocks a signal it has positive evidence against. */
-    private analystAllows(symbol: string, side: Side): boolean {
+    /** Analyst second opinion: only blocks a signal it has positive evidence against. Logged per market+strategy. */
+    private analystAllows(symbol: string, side: Side, strategyId?: string | null): boolean {
         const book = this.books.get(symbol);
         if (!book) return true;
-        const verdict = assessSide({ symbol, ticks: book.ticks, candles: book.candles.candles.slice(), now: this.now() }, side);
-        if (!verdict.allow && this.now() - this.lastBlockLog > BLOCK_LOG_EVERY_MS) {
-            this.lastBlockLog = this.now();
-            this.deps.log(`🧠 Analyst vetoed ${side} on ${symbol}: ${verdict.reason}.`);
+        const verdict = assessSide({ symbol, ticks: book.ticks, candles: book.candles.candles.slice(), now: this.now() }, side, strategyId);
+        if (!verdict.allow) {
+            const key = `${symbol}|${strategyId ?? "-"}|${side}`;
+            if (this.now() - (this.lastBlockLog.get(key) ?? -Infinity) > BLOCK_LOG_EVERY_MS) {
+                this.lastBlockLog.set(key, this.now());
+                this.deps.log(`🧠 Analyst vetoed ${side} on ${symbol}${strategyId ? ` (${strategyId})` : ""}: ${verdict.reason}.`);
+            }
         }
         return verdict.allow;
     }
@@ -427,9 +430,15 @@ export class ScanEngine implements BotEngine {
         if (this.adaptive) {
             this.observeAdaptive(symbol, price, epoch, t, listening);
         } else {
-            const signal = this.trackers.get(symbol)?.update(price) ?? null;
-            if (signal && listening && this.analystAllows(symbol, signal.side)) {
-                this.signals.set(symbol, { symbol, strategyId: "ema_rsi", side: signal.side, strength: signal.strength, reason: signal.reason, at: t });
+            const tracker = this.trackers.get(symbol);
+            const signal = tracker?.update(price) ?? null;
+            if (signal && listening) {
+                if (this.analystAllows(symbol, signal.side, "ema_rsi")) {
+                    this.signals.set(symbol, { symbol, strategyId: "ema_rsi", side: signal.side, strength: signal.strength, reason: signal.reason, at: t });
+                } else {
+                    // Vetoed: let the same side fire again later instead of waiting for the opposite side first.
+                    tracker?.resetSignal();
+                }
             }
         }
         this.checkTimeouts(t);
@@ -461,8 +470,10 @@ export class ScanEngine implements BotEngine {
             if (this.shadow.onTick(keyOf(symbol, id), price, epoch)) this.shadowResolved++;
         }
         for (const sig of pool.update(price)) {
+            // Paper-trade only what the analyst would let through, so the evidence describes the live population.
+            if (!this.analystAllows(symbol, sig.side, sig.strategyId)) continue;
             this.shadow.open(keyOf(symbol, sig.strategyId), sig.side, price, epoch);
-            if (listening && this.analystAllows(symbol, sig.side)) {
+            if (listening) {
                 this.signals.set(keyOf(symbol, sig.strategyId), {
                     symbol,
                     strategyId: sig.strategyId,
@@ -487,10 +498,13 @@ export class ScanEngine implements BotEngine {
         const best = new Map<string, EligibleSignal>();
         for (const [, info] of fresh) {
             const st = this.shadow.stats(keyOf(info.symbol, info.strategyId), this.z);
-            if (st.n < s.minShadowTrades || st.lowerPct === null) continue;
-            if (s.requireEvidence && st.lowerPct <= s.breakevenPct) continue;
+            if (s.requireEvidence && (st.n < s.minShadowTrades || st.lowerPct === null || st.lowerPct <= s.breakevenPct)) continue;
+            // Explore mode: evidence is optional, but still used to rank when it exists.
+            // Immature samples are not evidence: strip them so the picker judges the candidate on its quote alone.
+            const mature = st.n >= s.minShadowTrades && st.lowerPct !== null;
+            const lower = mature ? (st.lowerPct as number) : undefined;
             const cur = best.get(info.symbol);
-            if (!cur || st.lowerPct > (cur.lower ?? -1)) best.set(info.symbol, { info, lower: st.lowerPct, n: st.n });
+            if (!cur || (lower ?? -1) > (cur.lower ?? -1)) best.set(info.symbol, { info, lower, n: st.n });
         }
         return [...best.values()].sort((a, b) => (b.lower ?? 0) - (a.lower ?? 0)).slice(0, MAX_CANDIDATES);
     }

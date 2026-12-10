@@ -98,16 +98,25 @@ export function analyseMarket(input: MarketObservation): EnhancedMarketAnalysis 
     ? momentum / prices[prices.length - 6]
     : 0;
 
-  // 1. Volatility Sweet-Spot Gate (Avoid dead chop AND erratic spikes)
-  const MIN_VOL = 0.00015;
-  const MAX_VOL = 0.0015;
+  // 1. Volatility gate. Thresholds are RELATIVE to the market's own recent behaviour so the same
+  //    analyst works on forex/commodities (tiny tick moves) and synthetics (large tick moves).
+  //    A fixed absolute floor used to label most non-synthetic markets "too flat" forever.
+  const longWindow = prices.slice(-120);
+  const longReturns = longWindow.slice(1).map((p, i) => (p - longWindow[i]) / longWindow[i]);
+  const longMean = longReturns.length ? longReturns.reduce((a, b) => a + b, 0) / longReturns.length : 0;
+  const longVol = longReturns.length > 1
+    ? Math.sqrt(longReturns.reduce((sum, r) => sum + (r - longMean) ** 2, 0) / (longReturns.length - 1))
+    : 0;
+  const DEAD_VOL = 1e-7; // genuinely no movement
+  const MAX_VOL_ABS = 0.004; // absolute blow-off ceiling
+  const SPIKE_RATIO = 3; // short-window vol vs the market's own longer-window vol
 
   let regime: MarketRegime = "unknown";
   if (prices.length >= 60 && fast !== null && slow !== null && baseline !== null) {
-    if (volPct > MAX_VOL) {
+    if (volPct > MAX_VOL_ABS || (prices.length >= 90 && longVol > 0 && volPct > longVol * SPIKE_RATIO)) {
       regime = "volatile";
       rejectReasons.push("Volatility spike exceeds safe threshold.");
-    } else if (volPct < MIN_VOL) {
+    } else if (volPct < DEAD_VOL) {
       regime = "ranging";
       rejectReasons.push("Market too flat (insufficient volatility).");
     } else if (efficiency < 0.28) {

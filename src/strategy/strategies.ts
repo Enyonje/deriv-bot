@@ -1,4 +1,7 @@
 import { Rsi } from "./indicators";
+import { analyseMarket } from "../agents/market-intelligence";
+import { evaluateStrategies } from "../agents/strategy-agent";
+import type { StrategySignal } from "../agents/types";
 import {
     type Side,
     type Signal,
@@ -9,21 +12,31 @@ export type StrategyId =
     | "ema_rsi"
     | "rsi_reversion"
     | "bollinger_reversion"
-    | "breakout";
+    | "breakout"
+    | "trend_momentum"
+    | "ema_pullback";
 
 export const ALL_STRATEGY_IDS: StrategyId[] = [
     "ema_rsi",
     "rsi_reversion",
     "bollinger_reversion",
-    "breakout"
+    "breakout",
+    // The analyst/strategist agents' setups, so single-market and multi-market share one strategy set.
+    "trend_momentum",
+    "ema_pullback"
 ];
 
 export const STRATEGY_LABELS: Record<StrategyId, string> = {
     ema_rsi: "Adaptive EMA + RSI Momentum",
     rsi_reversion: "Confirmed RSI Mean Reversion",
     bollinger_reversion: "Adaptive Bollinger Reversion",
-    breakout: "Confirmed Momentum Breakout"
+    breakout: "Confirmed Momentum Breakout",
+    trend_momentum: "Trend Momentum Continuation",
+    ema_pullback: "EMA Pullback Bounce"
 };
+
+/** Strategies that bet against the short-term move; the analyst must not veto them for being counter-trend. */
+export const REVERSION_STRATEGY_IDS: ReadonlySet<string> = new Set(["rsi_reversion", "bollinger_reversion"]);
 
 const MIN_SAMPLES_FOR_QUALIFICATION = 100;
 const WILSON_Z = 1.96;
@@ -73,6 +86,8 @@ interface MarketContext {
     momentum: number;
     efficiency: number;
     prices: number[];
+    /** Strategist (agents/strategy-agent) signals for this tick, computed once per tick by PoolTracker. */
+    agent?: StrategySignal[];
 }
 
 function calculateEMA(values: number[], period: number): number {
@@ -517,6 +532,35 @@ class Breakout implements PoolStrategy {
  * Runs four independent strategies against
  * a shared market-analysis engine.
  */
+/** Runs the analyst + strategist agents over a rolling tick window, once per tick. */
+class AgentFeed {
+    private readonly prices: number[] = [];
+
+    constructor(private readonly symbol: string) { }
+
+    push(price: number): StrategySignal[] {
+        this.prices.push(price);
+        if (this.prices.length > 200) this.prices.shift();
+        if (this.prices.length < 60) return [];
+        const analysis = analyseMarket({ symbol: this.symbol, prices: this.prices, timestamp: 0 });
+        return evaluateStrategies(analysis);
+    }
+}
+
+class AgentStrategy implements PoolStrategy {
+    constructor(readonly id: "trend_momentum" | "ema_pullback") { }
+
+    update(_price: number, market: MarketContext): Signal | null {
+        const hit = market.agent?.find((s) => s.strategyId === this.id);
+        return hit ? { side: hit.side, reason: hit.reason } : null;
+    }
+}
+
+export interface PoolOptions {
+    /** Include the analyst/strategist agent strategies (default true). */
+    includeAgent?: boolean;
+}
+
 export class PoolTracker {
     private readonly strategies: PoolStrategy[];
 
@@ -535,10 +579,14 @@ export class PoolTracker {
         { trades: number; wins: number }
     >();
 
+    private readonly agentFeed: AgentFeed | null;
+
     constructor(
         readonly symbol: string,
-        params: StrategyParams
+        params: StrategyParams,
+        options: PoolOptions = {}
     ) {
+        this.agentFeed = options.includeAgent === false ? null : new AgentFeed(symbol);
         this.analyzer = new MarketAnalyzer(
             params.rsiPeriod,
             params.slowPeriod
@@ -548,7 +596,10 @@ export class PoolTracker {
             new EmaRsiPool(params),
             new RsiReversion(params),
             new BollingerReversion(params.slowPeriod),
-            new Breakout(params.slowPeriod)
+            new Breakout(params.slowPeriod),
+            ...(options.includeAgent === false
+                ? []
+                : [new AgentStrategy("trend_momentum"), new AgentStrategy("ema_pullback")])
         ];
 
         this.warmup =
@@ -702,6 +753,8 @@ export class PoolTracker {
         this.last = price;
 
         const market = this.analyzer.update(price);
+
+        if (this.agentFeed) market.agent = this.agentFeed.push(price);
 
         this.currentMarket = market;
 
