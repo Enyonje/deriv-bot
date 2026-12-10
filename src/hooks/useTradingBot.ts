@@ -58,15 +58,14 @@ export function useTradingBot({ status, currency, symbol, send, addMessageListen
             const base = { settings, currency, send, log, onChange: setSnapshot };
             let engine: BotEngine;
             if (auto) {
-                // Adaptive mode keeps its paper-trading record in this browser, per strategy settings and duration.
+                // Both scanner modes share persisted paper evidence, keyed to strategy settings and contract duration.
                 const key = evidenceKey(settings, auto.scan);
                 engine = new ScanEngine({
                     ...base,
                     scan: auto.scan,
                     symbols: auto.symbols,
-                    ...(auto.scan.adaptive
-                        ? { shadowState: loadEvidence(key), onShadowSave: (state: ShadowState) => saveEvidence(key, state) }
-                        : {}),
+                    shadowState: loadEvidence(key),
+                    onShadowSave: (state: ShadowState) => saveEvidence(key, state),
                 });
             } else {
                 engine = new TradingEngine({ ...base, symbol, profile, ledger: getLedger(), onLedgerChange: notifyLedgerChanged });

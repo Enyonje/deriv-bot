@@ -1,7 +1,7 @@
 import type { BotEngine, BotSnapshot, MarketRow, Phase, StrategyRow, TradeRecord } from "./engine";
 import { parseQuote, isHouseMarginAcceptable } from "./quotes";
 import { RiskManager } from "./risk";
-import { MarketTracker, pickBest, pickBestEdge, winRateGuard, zOneSided, type Candidate } from "./scanner";
+import { pickBestEdge, winRateGuard, zOneSided, type Candidate } from "./scanner";
 import type { BotSettings, ScanSettings } from "./settings";
 import { ShadowBook, type ShadowState } from "./shadow";
 import type { Side } from "./strategy";
@@ -73,7 +73,6 @@ export class ScanEngine implements BotEngine {
 
     private readonly adaptive: boolean;
     private readonly risk: RiskManager;
-    private readonly trackers = new Map<string, MarketTracker>();
     private readonly pools = new Map<string, PoolTracker>();
     private readonly shadow: ShadowBook;
     private readonly z: number;
@@ -113,8 +112,7 @@ export class ScanEngine implements BotEngine {
         this.adaptive = deps.scan.adaptive;
         this.risk = new RiskManager(deps.settings);
         deps.symbols.forEach((symbol, i) => {
-            this.trackers.set(symbol, new MarketTracker(symbol, deps.settings));
-            if (this.adaptive) this.pools.set(symbol, new PoolTracker(symbol, deps.settings));
+            this.pools.set(symbol, new PoolTracker(symbol, deps.settings));
             this.tickReqs.set(SCAN_TICK_REQ_BASE + i, symbol);
             this.candleReqs.set(CANDLE_REQ_BASE + i, symbol);
             this.books.set(symbol, { ticks: [], candles: new CandleBuilder(60) });
@@ -173,7 +171,7 @@ export class ScanEngine implements BotEngine {
     get snapshot(): BotSnapshot {
         const markets: MarketRow[] = this.deps.symbols.map((symbol) => ({
             symbol,
-            lastPrice: this.pools.get(symbol)?.lastPrice ?? this.trackers.get(symbol)?.lastPrice ?? null,
+            lastPrice: this.pools.get(symbol)?.lastPrice ?? null,
             signal: this.currentSignal(symbol),
             trades: this.symbolStats.get(symbol)?.trades ?? 0,
             wins: this.symbolStats.get(symbol)?.wins ?? 0,
@@ -187,7 +185,7 @@ export class ScanEngine implements BotEngine {
             indicators: { fast: null, slow: null, rsi: null },
             markets,
             decision: this.decision,
-            ...(this.adaptive ? { strategies: this.strategyRows(), evidenceNote: this.evidenceNote } : {}),
+            strategies: this.strategyRows(), evidenceNote: this.evidenceNote,
         };
     }
 
@@ -201,7 +199,7 @@ export class ScanEngine implements BotEngine {
     }
 
     private saveShadow() {
-        if (this.adaptive) this.deps.onShadowSave?.(this.shadow.serialize());
+        this.deps.onShadowSave?.(this.shadow.serialize());
         this.shadowResolved = 0;
     }
 
@@ -214,7 +212,7 @@ export class ScanEngine implements BotEngine {
             `🚀 Institutional ${this.adaptive ? "Adaptive" : "Auto-select"} Scanner Active on ${this.deps.symbols.length} market(s): ` +
             `Stake ${this.deps.settings.stake} ${this.deps.currency}, ${s.duration}${s.durationUnit}, margin cap ${s.maxMarginPct}%.`,
         );
-        if (this.adaptive) this.deps.log(this.evidenceNote);
+        this.deps.log(this.evidenceNote);
         this.notifyTelemetry("scanner_started", { symbolsCount: this.deps.symbols.length });
         this.subscribeTicks();
         this.emit();
@@ -256,8 +254,7 @@ export class ScanEngine implements BotEngine {
     }
 
     private anyReady(): boolean {
-        const source = this.adaptive ? this.pools : this.trackers;
-        return [...source].some(([symbol, t]) => !this.excluded.has(symbol) && t.ready);
+        return [...this.pools].some(([symbol, pool]) => !this.excluded.has(symbol) && pool.ready);
     }
 
     private subscribeTicks() {
@@ -427,20 +424,7 @@ export class ScanEngine implements BotEngine {
             book.candles.push(epoch, price);
         }
 
-        if (this.adaptive) {
-            this.observeAdaptive(symbol, price, epoch, t, listening);
-        } else {
-            const tracker = this.trackers.get(symbol);
-            const signal = tracker?.update(price) ?? null;
-            if (signal && listening) {
-                if (this.analystAllows(symbol, signal.side, "ema_rsi")) {
-                    this.signals.set(symbol, { symbol, strategyId: "ema_rsi", side: signal.side, strength: signal.strength, reason: signal.reason, at: t });
-                } else {
-                    // Vetoed: let the same side fire again later instead of waiting for the opposite side first.
-                    tracker?.resetSignal();
-                }
-            }
-        }
+        this.observeAdaptive(symbol, price, epoch, t, listening);
         this.checkTimeouts(t);
 
         if (this.phase === "warming_up" && this.anyReady()) {
@@ -451,11 +435,11 @@ export class ScanEngine implements BotEngine {
 
         if (this.phase === "idle" && this.enabled) {
             const fresh = this.freshSignals(t);
-            const usable = this.adaptive ? this.eligible(fresh) : fresh;
+            const usable = this.eligible(fresh);
             if (usable.length > 0) {
                 this.phase = "collecting";
                 this.collectStart = t;
-            } else if (this.adaptive && fresh.length > 0) {
+            } else if (fresh.length > 0) {
                 this.noteNoEvidence(t, fresh);
             }
         }
@@ -498,9 +482,10 @@ export class ScanEngine implements BotEngine {
         const best = new Map<string, EligibleSignal>();
         for (const [, info] of fresh) {
             const st = this.shadow.stats(keyOf(info.symbol, info.strategyId), this.z);
-            if (s.requireEvidence && (st.n < s.minShadowTrades || st.lowerPct === null || st.lowerPct <= s.breakevenPct)) continue;
-            // Explore mode: evidence is optional, but still used to rank when it exists.
-            // Immature samples are not evidence: strip them so the picker judges the candidate on its quote alone.
+            const evidenceRequired = !this.adaptive || s.requireEvidence;
+            if (evidenceRequired && (st.n < s.minShadowTrades || st.lowerPct === null || st.lowerPct <= s.breakevenPct)) continue;
+            // Immature samples never receive an evidence score. Adaptive explore mode may
+            // trade them only when explicitly configured; standard mode always requires proof.
             const mature = st.n >= s.minShadowTrades && st.lowerPct !== null;
             const lower = mature ? (st.lowerPct as number) : undefined;
             const cur = best.get(info.symbol);
@@ -522,7 +507,7 @@ export class ScanEngine implements BotEngine {
                 bestText = `best is ${STRATEGY_LABELS[info.strategyId as StrategyId] ?? info.strategyId} on ${info.symbol} at ${st.lowerPct.toFixed(1)}% over ${st.n} paper trades`;
             }
         }
-        this.decision = `Signals detected, awaiting statistical confidence threshold (${bestText}; needs ${s.minShadowTrades}+ trades > ${s.breakevenPct}%). Holding.`;
+        this.decision = `Signals detected, awaiting saved strategy evidence (${bestText}; needs ${s.minShadowTrades}+ paper trades and a cautious win rate above ${s.breakevenPct}%). Holding.`;
         this.deps.log(`🔎 [Scanner] ${this.decision}`);
     }
 
@@ -546,9 +531,7 @@ export class ScanEngine implements BotEngine {
             return;
         }
         const fresh = this.freshSignals(t);
-        const picks: EligibleSignal[] = this.adaptive
-            ? this.eligible(fresh)
-            : fresh.slice(0, MAX_CANDIDATES).map(([, info]) => ({ info }));
+        const picks: EligibleSignal[] = this.eligible(fresh);
 
         if (picks.length === 0) {
             this.cooldownUntil = t + this.deps.settings.cooldownSeconds * 1000;
@@ -568,9 +551,7 @@ export class ScanEngine implements BotEngine {
                 reason: info.reason,
                 call: null,
                 put: null,
-                ...(this.adaptive
-                    ? { strategyLabel: STRATEGY_LABELS[info.strategyId as StrategyId], lowerPct: lower ?? null, sample: n ?? 0 }
-                    : {}),
+                strategyLabel: STRATEGY_LABELS[info.strategyId as StrategyId], lowerPct: lower ?? null, sample: n ?? 0,
             });
             for (const side of ["CALL", "PUT"] as const) {
                 const reqId = this.nextReq++;
@@ -629,9 +610,7 @@ export class ScanEngine implements BotEngine {
         // Filter candidates against institutional house margin limits
         const validCandidates = cands.filter(c => isHouseMarginAcceptable(c.call, c.put, this.deps.scan.maxMarginPct));
 
-        const pick = this.adaptive
-            ? pickBestEdge(validCandidates, this.deps.scan.maxMarginPct, this.deps.scan.requireEvidence)
-            : pickBest(validCandidates, this.deps.scan.maxMarginPct);
+        const pick = pickBestEdge(validCandidates, this.deps.scan.maxMarginPct, !this.adaptive || this.deps.scan.requireEvidence);
 
         this.decision = pick.summary;
         this.deps.log(`🔎 [Decision] ${pick.summary}`);
