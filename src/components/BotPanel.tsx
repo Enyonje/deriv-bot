@@ -12,7 +12,7 @@ import type { Profile, UnifiedVerdict } from "../agents/unified-analyst";
 import AnalystCard from "./AnalystCard";
 import WorkerCard from "./WorkerCard";
 import { useWorkerBot } from "../hooks/useWorkerBot";
-import type { BotSnapshot, Phase } from "../strategy/engine";
+import { EMPTY_SNAPSHOT, type BotSnapshot, type Phase } from "../strategy/engine";
 import { clearEvidence, evidenceKey } from "../lib/evidenceStore";
 import { breakevenWinRatePct, wilsonLowerPct } from "../strategy/scanner";
 import {
@@ -204,7 +204,6 @@ export default function BotPanel({
         : snapshot;
     const {
         phase,
-        stats,
         indicators,
         trades,
         haltReason,
@@ -213,6 +212,13 @@ export default function BotPanel({
         strategies,
         evidenceNote,
     } = displayedSnapshot;
+    // A newly queued worker session intentionally starts with a minimal
+    // { phase, trades } snapshot. Older database snapshots can also lack
+    // fields added by newer dashboard versions. Normalize before rendering.
+    const stats = {
+        ...EMPTY_SNAPSHOT.stats,
+        ...(displayedSnapshot.stats ?? {}),
+    };
 
     const running = workerOwnsSession || (phase !== "stopped" && phase !== "halted");
     const stopping = running && phase === "open";
