@@ -23,8 +23,6 @@ interface RuntimeConfig {
   currency: string;
 }
 
-// Use the pooled Neon URL for normal queries and a direct URL for the
-// session-level advisory lock. Both may fall back to DATABASE_URL.
 const workerDatabaseUrl = process.env.WORKER_DATABASE_URL || process.env.DATABASE_URL;
 const workerLockDatabaseUrl = process.env.WORKER_LOCK_DATABASE_URL;
 const sslConfig = process.env.PGSSLMODE === 'disable' ? false : { rejectUnauthorized: false };
@@ -210,7 +208,9 @@ async function initDb() {
     throw new Error('WORKER_ENCRYPTION_KEY is required and must contain at least 32 characters.');
   }
   if (!workerLockDatabaseUrl) {
-    throw new Error('WORKER_LOCK_DATABASE_URL is required and must use the Neon direct/session connection endpoint (not a transaction-pooled URL).');
+    throw new Error(
+      'WORKER_LOCK_DATABASE_URL is required and must use the Neon direct/session connection endpoint (not a transaction-pooled URL).'
+    );
   }
   const sql = await readFile(new URL('./schema.sql', import.meta.url), 'utf8');
   await queryWithRetry(() => withClient((c) => c.query(sql)));
@@ -220,7 +220,15 @@ async function initDb() {
   console.log('[worker] database initialized');
 }
 
+function clearLockRetryTimer() {
+  if (lockRetryTimer) {
+    clearTimeout(lockRetryTimer);
+    lockRetryTimer = null;
+  }
+}
+
 async function closeLockClient(): Promise<void> {
+  clearLockRetryTimer();
   hasWorkerLock = false;
   const current = lockClient;
   lockClient = null;
@@ -253,9 +261,23 @@ function scheduleLockRetry() {
 
 async function acquireWorkerLock(): Promise<void> {
   if (shuttingDown) return;
-  await closeLockClient();
+  clearLockRetryTimer();
+  hasWorkerLock = false;
+
+  const previous = lockClient;
+  lockClient = null;
+  if (previous) {
+    try {
+      await previous.end();
+    } catch {
+      /* ignore */
+    }
+  }
+
   if (!workerLockDatabaseUrl) {
-    throw new Error('WORKER_LOCK_DATABASE_URL is required and must use the Neon direct/session connection endpoint.');
+    throw new Error(
+      'WORKER_LOCK_DATABASE_URL is required and must use the Neon direct/session connection endpoint.'
+    );
   }
 
   const client = new Client({
@@ -291,6 +313,7 @@ async function acquireWorkerLock(): Promise<void> {
     console.log('[worker] database advisory lock acquired');
   } catch (error) {
     await client.end().catch(() => undefined);
+    scheduleLockRetry();
     throw error;
   }
 }
@@ -303,13 +326,17 @@ async function flushPersist() {
     if (persistBackoffMs > 0) {
       await new Promise((r) => setTimeout(r, persistBackoffMs));
     }
+    const phase = String((snapshot as { phase?: unknown }).phase || 'stopped');
+    const clearDesired = phase === 'halted' || phase === 'stopped';
     await queryWithRetry(
       () =>
         withClient((c) =>
           c.query(
-            'UPDATE bot_runtime SET status=$1,snapshot=$2::jsonb,shadow_state=$3::jsonb,logs=$4::jsonb,updated_at=NOW() WHERE id=1',
+            clearDesired
+              ? 'UPDATE bot_runtime SET status=$1,desired_running=false,snapshot=$2::jsonb,shadow_state=$3::jsonb,logs=$4::jsonb,updated_at=NOW() WHERE id=1'
+              : 'UPDATE bot_runtime SET status=$1,snapshot=$2::jsonb,shadow_state=$3::jsonb,logs=$4::jsonb,updated_at=NOW() WHERE id=1',
             [
-              String((snapshot as { phase?: unknown }).phase || 'stopped'),
+              phase,
               JSON.stringify(snapshot),
               JSON.stringify(lastShadow || {}),
               JSON.stringify(logs.slice(-200)),
@@ -345,8 +372,12 @@ function log(message: string) {
 
 function send(payload: Record<string, unknown>): boolean {
   if (!socket || socket.readyState !== WebSocket.OPEN) return false;
-  socket.send(JSON.stringify(payload));
-  return true;
+  try {
+    socket.send(JSON.stringify(payload));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function clearTimers() {
@@ -420,7 +451,11 @@ async function connectDeriv(creds: Account): Promise<void> {
       } catch {
         return;
       }
-      engine?.handleMessage(msg);
+      try {
+        engine?.handleMessage(msg);
+      } catch (err) {
+        console.error('[worker] engine handleMessage error:', formatErrorDetail(err));
+      }
       if (msg.msg_type === 'proposal_open_contract' && msg.proposal_open_contract?.is_sold) {
         const c = msg.proposal_open_contract;
         const trade = (snapshot as { trades?: Array<Record<string, any>> })?.trades?.find(
@@ -471,7 +506,7 @@ async function connectDeriv(creds: Account): Promise<void> {
         settled = true;
         rejectPromise(new Error('Deriv WebSocket closed before connection was established.'));
       }
-      if (!stopping && !shuttingDown && engine?.isActive) {
+      if (!stopping && !shuttingDown && engine?.isActive && account) {
         scheduleReconnect();
       }
     };
@@ -561,8 +596,12 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
     send,
     log,
     onChange: (next: BotSnapshot) => {
-      snapshot = next;
-      schedulePersist();
+      try {
+        snapshot = next;
+        schedulePersist();
+      } catch (err) {
+        console.error('[worker] snapshot update error:', formatErrorDetail(err));
+      }
     },
   };
   engine = new ScanEngine({
@@ -596,6 +635,11 @@ async function pollCommand() {
           const row = result.rows[0];
           if (!row) return;
           const commandKey = `${row.desired_running}:${row.updated_at?.toISOString?.() || row.updated_at}`;
+
+          if (commandKey === lastCommand && engine && !engine.isActive && row.desired_running) {
+            await c.query("UPDATE bot_runtime SET desired_running=false,updated_at=NOW() WHERE id=1");
+            return;
+          }
           if (commandKey === lastCommand) return;
 
           if (!row.desired_running) {
@@ -695,10 +739,7 @@ async function main() {
       clearTimeout(pollTimer);
       pollTimer = null;
     }
-    if (lockRetryTimer) {
-      clearTimeout(lockRetryTimer);
-      lockRetryTimer = null;
-    }
+    clearLockRetryTimer();
     try {
       await stopRuntime();
     } catch {
@@ -722,7 +763,7 @@ async function main() {
 void main().catch(async (error) => {
   console.error('[worker] fatal startup error:', formatErrorDetail(error));
   if (pollTimer) clearTimeout(pollTimer);
-  if (lockRetryTimer) clearTimeout(lockRetryTimer);
+  clearLockRetryTimer();
   await closeLockClient();
   await pool.end().catch(() => undefined);
   await closeHealthServer();
