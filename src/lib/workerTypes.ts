@@ -1,5 +1,5 @@
 import type { RiskStats } from "../strategy/risk";
-import type { TradeRecord } from "../strategy/engine";
+import type { BotSnapshot, TradeRecord } from "../strategy/engine";
 
 /** What the browser may know about the background worker. Never contains credentials. */
 export interface WorkerStatus {
@@ -19,6 +19,8 @@ export interface WorkerStatus {
     phase: string;
     haltReason: string | null;
     stats: RiskStats | null;
+    /** Full authoritative snapshot emitted by the background ScanEngine. */
+    snapshot: BotSnapshot | null;
     trades: TradeRecord[];
     logs: string[];
     updatedAt: string | null;
@@ -36,6 +38,7 @@ export const EMPTY_WORKER_STATUS: WorkerStatus = {
     phase: "stopped",
     haltReason: null,
     stats: null,
+    snapshot: null,
     trades: [],
     logs: [],
     updatedAt: null,

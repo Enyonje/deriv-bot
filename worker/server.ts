@@ -589,7 +589,12 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
   account = creds;
   runtimeConfig = { ...config, scan: effectiveScan };
   lastShadow = shadow;
-  await connectDeriv(creds);
+  // Publish a non-terminal state before the first log or DB write. Otherwise a
+  // stale `stopped` snapshot can race the queued command and clear desired_running.
+  snapshot = { phase: 'warming_up', haltReason: null, trades: [], stats: {
+    pnl: 0, trades: 0, wins: 0, losses: 0, breakevenTrades: 0,
+    consecutiveLosses: 0, winRate: null, currentStake: 0, maxDrawdown: 0,
+  }, indicators: { fast: null, slow: null, rsi: null } };
   const base = {
     settings: config.settings,
     currency: config.currency,
@@ -604,6 +609,8 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
       }
     },
   };
+  // Construct the engine before connecting so no Deriv messages are lost during
+  // the WebSocket handshake. Start subscriptions only after the socket is open.
   engine = new ScanEngine({
     ...base,
     scan: effectiveScan,
@@ -614,6 +621,8 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
       schedulePersist();
     },
   });
+  schedulePersist();
+  await connectDeriv(creds);
   engine.start();
   log('Background trading session started. It is independent of the browser connection.');
   await queryWithRetry(() =>

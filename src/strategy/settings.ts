@@ -108,8 +108,8 @@ export const DEFAULT_SCAN_SETTINGS: ScanSettings = {
     maxMarginPct: 5.0, // Tighter institutional house margin cap
     collectSeconds: 3,
     signalMaxAgeSeconds: 10,
-    targetWinRatePct: 70,
-    minSampleTrades: 20,
+    targetWinRatePct: 80,
+    minSampleTrades: 50,
     adaptive: true,
     requireEvidence: true,
     minShadowTrades: 100,

@@ -7,7 +7,7 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "worker": "tsx worker/server.ts",
+    "worker": "node --env-file=.env.local --import tsx worker/server.ts",
     "worker:check": "tsc -p worker/tsconfig.json",
     "test": "tsx --test tests/*.test.ts"
   },

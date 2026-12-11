@@ -12,7 +12,7 @@ import type { Profile, UnifiedVerdict } from "../agents/unified-analyst";
 import AnalystCard from "./AnalystCard";
 import WorkerCard from "./WorkerCard";
 import { useWorkerBot } from "../hooks/useWorkerBot";
-import type { Phase } from "../strategy/engine";
+import type { BotSnapshot, Phase } from "../strategy/engine";
 import { clearEvidence, evidenceKey } from "../lib/evidenceStore";
 import { breakevenWinRatePct, wilsonLowerPct } from "../strategy/scanner";
 import {
@@ -193,6 +193,15 @@ export default function BotPanel({
         universeGroups[0]?.market ??
         "";
 
+    // The worker snapshot is authoritative whenever a background session is
+    // requested. Do not show browser-local analyst/strategy state as if it were
+    // the process actually making trades.
+    const workerOwnsSession = worker.status.mine && worker.status.desiredRunning;
+    const workerSnapshot = worker.status.snapshot as BotSnapshot | null;
+    const showWorkerSnapshot = workerOwnsSession || workerSnapshot?.phase === "halted";
+    const displayedSnapshot: BotSnapshot = showWorkerSnapshot
+        ? (workerSnapshot ?? { ...snapshot, phase: "warming_up" })
+        : snapshot;
     const {
         phase,
         stats,
@@ -203,9 +212,9 @@ export default function BotPanel({
         decision,
         strategies,
         evidenceNote,
-    } = snapshot;
+    } = displayedSnapshot;
 
-    const running = phase !== "stopped" && phase !== "halted";
+    const running = workerOwnsSession || (phase !== "stopped" && phase !== "halted");
     const stopping = running && phase === "open";
 
     const canStart =
@@ -365,18 +374,39 @@ export default function BotPanel({
                 promise a win rate. Results here say nothing about future profitability.
             </p>
 
-            <AnalystCard
-                verdict={verdict}
-                profile={profile}
-                onProfileChange={onProfileChange}
-                backtest={backtester.result}
-                backtestRunning={backtester.running}
-                backtestError={backtester.error}
-                onBacktest={() => backtester.run(symbol, profile, Math.max(1, Number(values.durationTicks) || 5))}
-                background={{ wakeLock: background.wakeLock, alerts: background.alerts, enableAlerts: background.enableAlerts, running }}
-            />
+            {showWorkerSnapshot ? (
+                <section className="mb-4 rounded-xl border border-indigo-200 bg-indigo-50/60 p-4">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h3 className="text-sm font-bold text-slate-800">Live worker analysis</h3>
+                        <span className="text-xs font-semibold text-indigo-700">Authoritative · server-side</span>
+                    </div>
+                    <p className="mt-2 text-sm text-slate-700">{decision || "Worker is initializing market subscriptions and strategy evaluation."}</p>
+                    {evidenceNote && <p className="mt-2 text-xs text-slate-600">{evidenceNote}</p>}
+                    {strategies && strategies.length > 0 && (
+                        <div className="mt-3 overflow-x-auto">
+                            <table className="w-full text-xs text-left">
+                                <thead className="text-slate-500"><tr><th className="py-1 pr-3">Strategy</th><th className="py-1 pr-3">Samples</th><th className="py-1 pr-3">Win rate</th><th className="py-1">Evidence</th></tr></thead>
+                                <tbody>{strategies.slice(0, 8).map((item) => <tr key={`${item.symbol}:${item.strategyId}`} className="border-t border-indigo-100"><td className="py-1 pr-3">{item.symbol} · {item.label}</td><td className="py-1 pr-3">{item.n}</td><td className="py-1 pr-3">{item.winRatePct == null ? "—" : `${item.winRatePct.toFixed(1)}%`}</td><td className="py-1">{item.status.replaceAll("_", " ")}</td></tr>)}</tbody>
+                            </table>
+                        </div>
+                    )}
+                    {rows && rows.length > 0 && <div className="mt-3 grid grid-cols-2 gap-2 text-xs sm:grid-cols-3">{rows.slice(0, 12).map((item) => <div key={item.symbol} className="rounded-md border border-indigo-100 bg-white p-2"><strong>{item.symbol}</strong><div>Price: {item.lastPrice ?? "waiting"}</div><div>Signal: {item.signal ?? "none"}</div><div>{item.trades} trades · {item.wins} wins</div>{item.excluded && <div className="text-red-600">{item.excluded}</div>}</div>)}</div>}
+                    {!worker.status.workerOnline && <p className="mt-2 text-xs text-red-700">Worker heartbeat is stale. Displayed values are the last persisted snapshot, not live activity.</p>}
+                </section>
+            ) : (
+                <AnalystCard
+                    verdict={verdict}
+                    profile={profile}
+                    onProfileChange={onProfileChange}
+                    backtest={backtester.result}
+                    backtestRunning={backtester.running}
+                    backtestError={backtester.error}
+                    onBacktest={() => backtester.run(symbol, profile, Math.max(1, Number(values.durationTicks) || 5))}
+                    background={{ wakeLock: background.wakeLock, alerts: background.alerts, enableAlerts: background.enableAlerts, running }}
+                />
+            )}
 
-            {running && verdict.verdict === "WAIT" && (
+            {!showWorkerSnapshot && running && verdict.verdict === "WAIT" && (
                 <p className="mb-4 rounded-lg bg-slate-50 border border-slate-200 p-3 text-xs text-slate-700">
                     <strong>Analyst gate:</strong> {verdict.headline}
                     {verdict.blockers.length > 0 && ` (${verdict.blockers.slice(0, 2).join(" · ")})`}
@@ -670,7 +700,7 @@ export default function BotPanel({
                 <button
                     type="button"
                     onClick={handleStart}
-                    disabled={!canStart}
+                    disabled={!canStart || workerOwnsSession}
                     className="flex-1 bg-emerald-600 hover:bg-emerald-700 disabled:bg-slate-300 disabled:cursor-not-allowed text-white font-semibold p-3 rounded-lg transition-colors"
                 >
                     {ws.status !== "connected"
@@ -683,16 +713,16 @@ export default function BotPanel({
                 <button
                     type="button"
                     onClick={stop}
-                    disabled={!running}
+                    disabled={!running || workerOwnsSession}
                     className="bg-red-600 hover:bg-red-700 disabled:opacity-50 disabled:cursor-not-allowed text-white font-semibold px-6 py-3 rounded-lg transition-colors"
                 >
-                    {stopping ? "Stop after trade" : "Stop"}
+                    {workerOwnsSession ? "Managed below" : stopping ? "Stop after trade" : "Stop"}
                 </button>
 
             </div>
 
             <p className="mt-2 text-xs text-slate-500">
-                The browser bot runs in this tab; keep it open, or use the background bot below.
+                {workerOwnsSession ? "The background worker is the active trading engine. Analysis, strategy evidence and execution metrics below are sourced from its persisted snapshot." : "The browser bot runs in this tab; use the background bot below for server-side execution."}
                 A trade already placed always settles on Deriv.
                 Single-market mode uses tick contracts, which some markets don&apos;t offer;
                 it halts after repeated rejections.

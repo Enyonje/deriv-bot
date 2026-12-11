@@ -158,6 +158,7 @@ export async function readWorkerStatus(accountId: string): Promise<WorkerStatus>
             phase: mine ? String(snap.phase ?? "stopped") : "stopped",
             haltReason: mine && typeof snap.haltReason === "string" ? snap.haltReason : null,
             stats: mine && snap.stats ? snap.stats : null,
+            snapshot: mine && snap && typeof snap === "object" ? snap as import("../strategy/engine").BotSnapshot : null,
             trades: mine && Array.isArray(snap.trades) ? snap.trades.slice(-15) : [],
             logs: mine && Array.isArray(row.logs) ? (row.logs as string[]).slice(-30) : [],
             updatedAt: row.updated_at ? new Date(row.updated_at).toISOString() : null,

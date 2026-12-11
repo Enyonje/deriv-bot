@@ -8,9 +8,13 @@ CREATE TABLE IF NOT EXISTS bot_runtime (
   shadow_state JSONB NOT NULL DEFAULT '{}'::jsonb,
   logs JSONB NOT NULL DEFAULT '[]'::jsonb,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-  worker_heartbeat_at TIMESTAMPTZ
+  worker_heartbeat_at TIMESTAMPTZ,
+  account_id TEXT,
+  account_type TEXT
 );
 ALTER TABLE bot_runtime ADD COLUMN IF NOT EXISTS worker_heartbeat_at TIMESTAMPTZ;
+ALTER TABLE bot_runtime ADD COLUMN IF NOT EXISTS account_id TEXT;
+ALTER TABLE bot_runtime ADD COLUMN IF NOT EXISTS account_type TEXT;
 CREATE TABLE IF NOT EXISTS bot_trades (
   id BIGSERIAL PRIMARY KEY,
   trade_key TEXT NOT NULL UNIQUE,
