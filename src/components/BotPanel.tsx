@@ -397,9 +397,11 @@ export default function BotPanel({
                         Market selection
                     </legend>
 
-                    <label className="flex items-start gap-2 text-sm text-slate-800">
+                    <label htmlFor="scan-auto" className="flex items-start gap-2 text-sm text-slate-800">
 
                         <input
+                            id="scan-auto"
+                            name="scan-auto"
                             type="checkbox"
                             checked={auto}
                             onChange={(e) => setAuto(e.target.checked)}
@@ -426,6 +428,7 @@ export default function BotPanel({
 
                                 <select
                                     id="scan-universe"
+                                    name="scan-universe"
                                     value={universeKey}
                                     onChange={(e) => setUniverse(e.target.value)}
                                     className={inputClass}
@@ -449,6 +452,7 @@ export default function BotPanel({
 
                                 <select
                                     id="scan-unit"
+                                    name="scan-unit"
                                     value={unit}
                                     onChange={(e) => setUnit(e.target.value as DurationUnit)}
                                     className={inputClass}
@@ -467,6 +471,7 @@ export default function BotPanel({
 
                                     <input
                                         id={`scan-${f.key}`}
+                                        name={`scan-${f.key}`}
                                         type="number"
                                         inputMode="decimal"
                                         step={f.step}
@@ -488,9 +493,11 @@ export default function BotPanel({
                     {auto && (
                         <div className="mt-4 border-t border-slate-200 pt-3">
 
-                            <label className="flex items-start gap-2 text-sm text-slate-800">
+                            <label htmlFor="scan-adaptive" className="flex items-start gap-2 text-sm text-slate-800">
 
                                 <input
+                                    id="scan-adaptive"
+                                    name="scan-adaptive"
                                     type="checkbox"
                                     checked={adaptiveOn}
                                     onChange={(e) => setAdaptiveOn(e.target.checked)}
@@ -511,9 +518,11 @@ export default function BotPanel({
                             {adaptiveOn && (
                                 <>
 
-                                    <label className="mt-3 flex items-start gap-2 text-sm text-slate-800">
+                                    <label htmlFor="scan-require-evidence" className="mt-3 flex items-start gap-2 text-sm text-slate-800">
 
                                         <input
+                                            id="scan-require-evidence"
+                                            name="scan-require-evidence"
                                             type="checkbox"
                                             checked={effectiveRequireEvidence}
                                             disabled={accountType === "real"}
@@ -543,6 +552,7 @@ export default function BotPanel({
 
                                                 <input
                                                     id={`scan-${f.key}`}
+                                                    name={`scan-${f.key}`}
                                                     type="number"
                                                     inputMode="decimal"
                                                     step={f.step}
@@ -610,6 +620,7 @@ export default function BotPanel({
 
                                     <input
                                         id={`bot-${f.key}`}
+                                        name={`bot-${f.key}`}
                                         type="number"
                                         inputMode="decimal"
                                         step={f.step}
