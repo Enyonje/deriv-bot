@@ -38,9 +38,9 @@ const WORKER_LOCK_ID =
 const pool = new Pool({
   connectionString: workerDatabaseUrl,
   ssl: sslConfig,
-  max: 4,
+  max: 3,
   idleTimeoutMillis: 20_000,
-  connectionTimeoutMillis: 30_000,
+  connectionTimeoutMillis: 15_000,
   keepAlive: true,
 });
 
@@ -123,6 +123,7 @@ const TRANSIENT_DB_CODES = new Set([
   'EPIPE',
   'ECONNREFUSED',
   'ENETUNREACH',
+  'EAI_AGAIN',
 ]);
 
 function formatErrorDetail(error: unknown): string {
@@ -146,8 +147,9 @@ function formatErrorDetail(error: unknown): string {
 
 function isTransientDbError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
-  const err = error as { code?: string; message?: string };
+  const err = error as { code?: string; message?: string; errors?: unknown[] };
   if (err.code && TRANSIENT_DB_CODES.has(err.code)) return true;
+  if (Array.isArray(err.errors) && err.errors.some((e) => isTransientDbError(e))) return true;
   const msg = (err.message || '').toLowerCase();
   return (
     msg.includes('timeout exceeded when trying to connect') ||
@@ -155,7 +157,9 @@ function isTransientDbError(error: unknown): boolean {
     msg.includes('connection reset') ||
     msg.includes('terminating connection due to administrator command') ||
     msg.includes('client has encountered a connection error') ||
-    msg.includes('connection timeout')
+    msg.includes('connection timeout') ||
+    msg.includes('etimedout') ||
+    msg.includes('enetunreach')
   );
 }
 
@@ -283,7 +287,7 @@ async function acquireWorkerLock(): Promise<void> {
   const client = new Client({
     connectionString: workerLockDatabaseUrl,
     ssl: sslConfig,
-    connectionTimeoutMillis: 30_000,
+    connectionTimeoutMillis: 15_000,
     keepAlive: true,
   });
 
@@ -343,7 +347,7 @@ async function flushPersist() {
             ]
           )
         ),
-      1
+      2
     );
     persistBackoffMs = 0;
   } catch (e) {
@@ -391,19 +395,37 @@ function clearTimers() {
   }
 }
 
-async function connectDeriv(creds: Account): Promise<void> {
-  const response = await fetch(
-    `${apiBase}/trading/v1/options/accounts/${encodeURIComponent(creds.accountId)}/otp`,
-    {
-      method: 'POST',
-      headers: { Authorization: `Bearer ${creds.pat}`, 'Deriv-App-ID': creds.appId },
-      signal: AbortSignal.timeout(12000),
+async function fetchOtpSession(creds: Account): Promise<string> {
+  const endpoint = `${apiBase}/trading/v1/options/accounts/${encodeURIComponent(creds.accountId)}/otp`;
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= 3; attempt++) {
+    try {
+      const response = await fetch(endpoint, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${creds.pat}`, 'Deriv-App-ID': creds.appId },
+        signal: AbortSignal.timeout(12000),
+      });
+      if (!response.ok) {
+        throw new Error(`Deriv session request failed (${response.status}).`);
+      }
+      const body = (await response.json()) as { data?: { url?: string } };
+      if (!body.data?.url) {
+        throw new Error('Deriv did not return a WebSocket session URL.');
+      }
+      return body.data.url;
+    } catch (err) {
+      lastError = err;
+      if (attempt < 3) {
+        await new Promise((r) => setTimeout(r, 1000 * attempt));
+      }
     }
-  );
-  if (!response.ok) throw new Error(`Deriv session request failed (${response.status}).`);
-  const body = (await response.json()) as { data?: { url?: string } };
-  if (!body.data?.url) throw new Error('Deriv did not return a WebSocket session URL.');
-  const url = new URL(body.data.url);
+  }
+  throw lastError instanceof Error ? lastError : new Error(formatErrorDetail(lastError));
+}
+
+async function connectDeriv(creds: Account): Promise<void> {
+  const sessionUrl = await fetchOtpSession(creds);
+  const url = new URL(sessionUrl);
   if (
     url.protocol !== 'wss:' ||
     url.host !== new URL(apiBase).host ||
@@ -589,12 +611,7 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
   account = creds;
   runtimeConfig = { ...config, scan: effectiveScan };
   lastShadow = shadow;
-  // Publish a non-terminal state before the first log or DB write. Otherwise a
-  // stale `stopped` snapshot can race the queued command and clear desired_running.
-  snapshot = { phase: 'warming_up', haltReason: null, trades: [], stats: {
-    pnl: 0, trades: 0, wins: 0, losses: 0, breakevenTrades: 0,
-    consecutiveLosses: 0, winRate: null, currentStake: 0, maxDrawdown: 0,
-  }, indicators: { fast: null, slow: null, rsi: null } };
+  await connectDeriv(creds);
   const base = {
     settings: config.settings,
     currency: config.currency,
@@ -609,8 +626,6 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
       }
     },
   };
-  // Construct the engine before connecting so no Deriv messages are lost during
-  // the WebSocket handshake. Start subscriptions only after the socket is open.
   engine = new ScanEngine({
     ...base,
     scan: effectiveScan,
@@ -621,8 +636,6 @@ async function startRuntime(creds: Account, config: RuntimeConfig, shadow: Shado
       schedulePersist();
     },
   });
-  schedulePersist();
-  await connectDeriv(creds);
   engine.start();
   log('Background trading session started. It is independent of the browser connection.');
   await queryWithRetry(() =>
@@ -686,7 +699,7 @@ async function pollCommand() {
             }
           }
         }),
-      1
+      2
     );
     pollBackoffMs = 2000;
   } catch (e) {
@@ -722,7 +735,6 @@ async function main() {
   await queryWithRetry(() =>
     withClient((c) => c.query('UPDATE bot_runtime SET worker_heartbeat_at=NOW() WHERE id=1'))
   );
-  // Fail closed after a worker restart. Evidence and trade history persist, but in-memory risk counters do not.
   await queryWithRetry(() =>
     withClient((c) =>
       c.query(
