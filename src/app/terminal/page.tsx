@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import BotPanel from "../../components/BotPanel";
+import SmartBotPanel from "../../components/SmartBotPanel";
 import LiveMarketPanel from "../../components/LiveMarketPanel";
 import { useCandles } from "../../hooks/useCandles";
 import { useUnifiedAnalysis } from "../../hooks/useUnifiedAnalysis";
@@ -204,7 +205,8 @@ export default function DerivBotPage() {
   const acct = useDerivAccount();
   const ws = useDerivWebSocket();
 
-  const [, setBotRunning] = useState(false);
+  const [botRunning, setBotRunning] = useState(false);
+  const [panel, setPanel] = useState<"smart" | "advanced">("smart");
   const [profile, setProfile] = useState<Profile>("strict");
   const [liveAcknowledged, setLiveAcknowledged] = useState(false);
 
@@ -552,16 +554,55 @@ export default function DerivBotPage() {
             profile={profile}
           />
 
-          <BotPanel
-            ws={ws}
-            accountType={account.accountType}
-            symbol={liveSymbol}
-            blocked={tradingBlocked}
-            onRunningChange={setBotRunning}
-            verdict={verdict}
-            profile={profile}
-            onProfileChange={setProfile}
-          />
+          <div
+            role="tablist"
+            aria-label="Bot type"
+            className="flex gap-2 rounded-xl border border-slate-800 bg-slate-900 p-1.5"
+          >
+            {(
+              [
+                ["smart", "Smart bot", "Proof first, recommended"],
+                ["advanced", "Advanced", "Classic settings"],
+              ] as const
+            ).map(([id, label, hint]) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                aria-selected={panel === id}
+                disabled={botRunning && panel !== id}
+                onClick={() => setPanel(id)}
+                title={botRunning && panel !== id ? "Stop the running bot before switching." : undefined}
+                className={`flex-1 rounded-lg px-4 py-2.5 text-left transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 disabled:cursor-not-allowed disabled:opacity-40 ${panel === id ? "bg-blue-600 text-white" : "text-slate-300 hover:bg-slate-800"}`}
+              >
+                <span className="block text-sm font-semibold">{label}</span>
+                <span className={`block text-xs ${panel === id ? "text-blue-100" : "text-slate-500"}`}>{hint}</span>
+              </button>
+            ))}
+          </div>
+
+          {panel === "smart" ? (
+            <SmartBotPanel
+              ws={ws}
+              accountType={account.accountType}
+              accountId={account.accountId}
+              symbol={liveSymbol}
+              connected={connected}
+              liveBlocked={isRealAccount && !liveAcknowledged}
+              onRunningChange={setBotRunning}
+            />
+          ) : (
+            <BotPanel
+              ws={ws}
+              accountType={account.accountType}
+              symbol={liveSymbol}
+              blocked={tradingBlocked}
+              onRunningChange={setBotRunning}
+              verdict={verdict}
+              profile={profile}
+              onProfileChange={setProfile}
+            />
+          )}
         </div>
       )}
     </main>

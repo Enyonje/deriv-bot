@@ -7,9 +7,11 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "worker": "node --env-file=.env.local --import tsx worker/server.ts",
+    "worker": "tsx worker/server.ts",
     "worker:check": "tsc -p worker/tsconfig.json",
-    "test": "tsx --test tests/*.test.ts"
+    "test": "tsx --test tests/*.test.ts",
+    "edge:report": "tsx scripts/edge-report.ts",
+    "test:core": "tsx --test tests/core.test.ts"
   },
   "dependencies": {
     "next": "16.4.3",

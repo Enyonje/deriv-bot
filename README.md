@@ -35,7 +35,7 @@ npm run dev
 
 This is a more conservative signal engine, not a guarantee of profitability or a verified 60%+ win rate. No source code change can establish predictive accuracy without representative historical data and out-of-sample testing.
 
-The current `/api/agents/decision` endpoint is a **preview-only** decision endpoint. It returns `execution: "not_requested"` and initializes example risk state for each request. It does not persist account P/L, consecutive losses, daily limits, or trade counts across requests, and it does not place Deriv orders. Do not connect this preview endpoint directly to live execution.
+The terminal now defaults to the **Smart bot** (`src/core`, `src/strategy/coreEngine.ts`; see `ARCHITECTURE.md`). The previous engines remain under the **Advanced** tab. The `/api/agents/decision` endpoint is a **preview-only** endpoint that runs `core.decide()` statelessly in practice mode (it ignores the old risk-policy fields). It returns `execution: "not_requested"` and initializes example risk state for each request. It does not persist account P/L, consecutive losses, daily limits, or trade counts across requests, and it does not place Deriv orders. Do not connect this preview endpoint directly to live execution.
 
 Before real-money use:
 1. Persist risk state server-side per account/session. The current browser trading engine keeps risk state in its running session, so a reload or a new browser session can reset those counters; this package does not claim that server-side persistence is implemented.

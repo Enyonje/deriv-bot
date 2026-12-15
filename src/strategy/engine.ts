@@ -4,6 +4,7 @@ import { EmaRsiStrategy, type IndicatorView, type Side } from "./strategy";
 import { analyseUnified, type Profile, type StrategyLedger, type UnifiedVerdict } from "../agents/unified-analyst";
 import { CandleBuilder, parseCandles, wilsonBoundsPct } from "../agents/technicals";
 import { breakevenWinRatePct } from "./scanner";
+import type { CoreView } from "./coreEngine";
 
 export type Phase =
     | "stopped"
@@ -46,6 +47,8 @@ export interface BotSnapshot {
     volatilityIndex?: number;
     /** The unified analyst's latest verdict for the traded market (single-market mode). */
     verdict?: UnifiedVerdict;
+    /** Evidence-first engine view (checklist, per-strategy proof status). Only set by CoreEngine. */
+    core?: CoreView;
 }
 
 export interface StrategyRow {
