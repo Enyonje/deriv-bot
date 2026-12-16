@@ -57,6 +57,8 @@ export interface CoreView {
     historyTicks: number;
     ready: boolean;
     status: string;
+    /** Why the bot stopped on its own (e.g. the market changed), for the UI to show. */
+    notice: string | null;
 }
 
 export interface CorePersisted {
@@ -84,9 +86,11 @@ export interface CoreEngineDeps {
 
 const HIST_REQ_BASE = 7_000_000;
 const REQ_BASE = 7_100_000;
-const HIST_TARGET = 15_000;
+// Deriv may cap a page well below what we ask for (2,000 in practice), so paging is driven by progress, not page size.
+const HIST_TARGET = 40_000;
 const HIST_PAGE = 5_000;
-const HIST_MAX_PAGES = 4;
+const HIST_MAX_PAGES = 30;
+const HIST_TIMEOUT_MS = 15_000;
 const PROBE_INTERVAL_MS = 15_000;
 const QUOTE_MAX_AGE_MS = 45_000;
 const REQUEST_TIMEOUT_MS = 10_000;
@@ -135,6 +139,9 @@ export class CoreEngine implements BotEngine {
     private hist = { prices: [] as number[], times: [] as number[] };
     private histPages = 0;
     private histDone = false;
+    private histAt = 0;
+    private lastRiskNote = "";
+    private stopNotice: string | null = null;
     private liveBuffer: { price: number; epoch: number }[] = [];
     private backtestDone = false;
     private backtestTicks = 0;
@@ -162,7 +169,11 @@ export class CoreEngine implements BotEngine {
         this.horizon = deps.preset.horizonTicks;
         this.paperStart = deps.paperStartBalance ?? 1000;
         const start = deps.mode === "paper" ? this.paperStart : Math.max(deps.getBalance() ?? 0, 0.01);
-        this.risk = new RiskGuard(deps.preset.limits, start, this.now(), deps.mode === "live" ? deps.riskRestore : undefined);
+        // Practice uses virtual money: loss pauses and daily caps would only starve the evidence we are collecting.
+        const limits = deps.mode === "paper"
+            ? { ...deps.preset.limits, maxConsecutiveLosses: 1_000_000, pauseMinutesAfterStreak: 0, maxDailyLossPct: 100, maxDrawdownPct: 100, maxTradesPerDay: 100_000, cooldownSeconds: 2 }
+            : deps.preset.limits;
+        this.risk = new RiskGuard(limits, start, this.now(), deps.mode === "live" ? deps.riskRestore : undefined);
     }
 
     private now(): number {
@@ -186,6 +197,28 @@ export class CoreEngine implements BotEngine {
         this.enabled = false;
         if (this.phase !== "halted" && this.pending.size === 0 && this.openContractId === null && this.paperPos === null) this.phase = "stopped";
         this.deps.log("🛑 Stop requested. Open positions will settle; no new entries.");
+        this.emit();
+    }
+
+    /**
+     * Stop immediately because the market the bot was bound to is no longer being streamed.
+     * A virtual position is voided (it never counts as evidence). A real order in flight cannot be voided,
+     * so that falls back to a graceful stop and settles normally.
+     */
+    abort(reason: string): void {
+        const realInFlight = this.openContractId !== null || [...this.pending.values()].some((p) => p.kind === "proposal" || p.kind === "buy");
+        if (realInFlight) { this.stop(); return; }
+        this.enabled = false;
+        this.stopNotice = reason;
+        this.pending.clear();
+        if (this.paperPos) {
+            const id = this.paperPos.tradeId;
+            this.trades = this.trades.filter((t) => t.id !== id);
+            this.paperPos = null;
+        }
+        if (this.phase !== "halted") this.phase = "stopped";
+        this.deps.log(`🛑 ${reason}`);
+        this.persist();
         this.emit();
     }
 
@@ -218,6 +251,7 @@ export class CoreEngine implements BotEngine {
     // ───────────────────────── history + backtest ─────────────────────────
 
     private requestHistory(end: number | "latest" = "latest"): void {
+        this.histAt = this.now();
         const ok = this.deps.send({
             ticks_history: this.deps.symbol,
             adjust_start_time: 1,
@@ -249,7 +283,7 @@ export class CoreEngine implements BotEngine {
         this.hist = { prices: [...prices.slice(0, cut), ...this.hist.prices], times: [...times.slice(0, cut), ...this.hist.times] };
         this.histPages++;
 
-        const more = this.hist.prices.length < HIST_TARGET && this.histPages < HIST_MAX_PAGES && cut > 0 && prices.length >= HIST_PAGE - 1;
+        const more = this.hist.prices.length < HIST_TARGET && this.histPages < HIST_MAX_PAGES && cut > 0 && prices.length >= 100;
         if (more) {
             this.statusText = `Loaded ${this.hist.prices.length.toLocaleString()} ticks…`;
             this.requestHistory(this.hist.times[0] - 1);
@@ -434,6 +468,12 @@ export class CoreEngine implements BotEngine {
         });
         this.lastDecision = decision;
         this.statusText = decision.headline;
+        const riskCheck = decision.checks.find((c) => c.name === "Risk limits");
+        if (riskCheck && !riskCheck.pass) {
+            if (riskCheck.detail !== this.lastRiskNote) { this.lastRiskNote = riskCheck.detail; this.deps.log(`⏸ ${riskCheck.detail}`); }
+        } else {
+            this.lastRiskNote = "";
+        }
 
         const snap = this.risk.snapshot();
         if (snap.halted) {
@@ -634,6 +674,7 @@ export class CoreEngine implements BotEngine {
     }
 
     private checkTimeouts(now: number): void {
+        if (!this.histDone && this.histAt > 0 && now - this.histAt > HIST_TIMEOUT_MS) this.finishHistory("History request timed out.");
         for (const [reqId, p] of [...this.pending]) {
             if (now - p.at <= REQUEST_TIMEOUT_MS) continue;
             this.pending.delete(reqId);
@@ -694,7 +735,7 @@ export class CoreEngine implements BotEngine {
             payoutRatioPct: this.payoutRatio === null ? null : this.payoutRatio * 100,
             regime: d?.regime.regime ?? "insufficient", regimeDetail: d?.regime.detail ?? "Waiting for data.",
             headline: d?.headline ?? this.statusText, checks: d?.checks ?? [], edges, balance: this.balanceNow(),
-            historyTicks: this.hist.prices.length, ready: this.backtestDone, status: this.statusText,
+            historyTicks: this.hist.prices.length, ready: this.backtestDone, status: this.statusText, notice: this.stopNotice,
         };
         return {
             phase: this.phase, haltReason: this.haltReason, trades: this.trades.slice(-MAX_TRADES_KEPT), stats: this.stats(),

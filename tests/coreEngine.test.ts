@@ -18,13 +18,13 @@ class FakeBroker {
     sent: any[] = [];
     queue: any[] = [];
     buys = 0;
-    constructor(private readonly history: number[], private readonly winContracts: boolean) {}
+    constructor(private readonly history: number[], private readonly winContracts: boolean, private readonly pageCap = 5000) {}
     send = (r: Record<string, unknown>): boolean => {
         this.sent.push(r);
         if (r.ticks_history) {
             const end = r.end === "latest" ? Infinity : Number(r.end);
             const idx = this.history.map((_, i) => i).filter((i) => EPOCH0 + i * 2 <= end);
-            const page = idx.slice(-5000);
+            const page = idx.slice(-Math.min(5000, this.pageCap));
             this.queue.push({ msg_type: "history", req_id: r.req_id, history: { prices: page.map((i) => this.history[i]), times: page.map((i) => EPOCH0 + i * 2) } });
         } else if (r.proposal) {
             const a = Number(r.amount);
@@ -46,15 +46,16 @@ class FakeBroker {
     }
 }
 
-function build(mode: "paper" | "live", opts: { book?: EdgeBook; win?: boolean; histN?: number; seed?: number } = {}) {
+function build(mode: "paper" | "live", opts: { book?: EdgeBook; win?: boolean; histN?: number; seed?: number; pageCap?: number } = {}) {
+    const logs: string[] = [];
     const all = drift(opts.seed ?? 5, 45_000, 0.15);
     const histN = opts.histN ?? 15_000;
-    const broker = new FakeBroker(all.slice(0, histN), opts.win ?? true);
+    const broker = new FakeBroker(all.slice(0, histN), opts.win ?? true, opts.pageCap);
     let clock = Date.UTC(2026, 0, 5, 8);
     let snap: BotSnapshot | null = null;
     const book = opts.book ?? new EdgeBook();
     const engine = new CoreEngine({
-        symbol: "R_100", currency: "USD", mode, preset: PRESETS.balanced, send: broker.send, onChange: (s) => { snap = s; }, log: () => {},
+        symbol: "R_100", currency: "USD", mode, preset: PRESETS.balanced, send: broker.send, onChange: (s) => { snap = s; }, log: (m) => { logs.push(m); },
         getBalance: () => 1000, edgeBook: book, now: () => clock,
     });
     engine.start();
@@ -66,7 +67,7 @@ function build(mode: "paper" | "live", opts: { book?: EdgeBook; win?: boolean; h
         engine.handleMessage({ msg_type: "tick", tick: { symbol: "R_100", quote: live[i], epoch: EPOCH0 + (histN + i) * 2 } });
         for (let k = 0; k < 6 && broker.queue.length; k++) broker.flush(engine);
     };
-    return { engine, broker, book, tick, snap: () => snap!, liveLen: live.length };
+    return { engine, broker, book, tick, logs, snap: () => snap!, liveLen: live.length };
 }
 
 describe("CoreEngine", () => {
@@ -87,12 +88,48 @@ describe("CoreEngine", () => {
         for (let i = 0; i < 8000; i++) h.tick(i);
         const s = h.snap();
         assert.ok(s.trades.length >= 10, `trades ${s.trades.length}`);
-        assert.ok(s.trades.length <= PRESETS.balanced.limits.maxTradesPerDay * 2);
         assert.ok(s.trades.every((t) => t.reason.startsWith("[paper]")));
         assert.equal(h.broker.buys, 0);
         assert.ok(s.stats.trades > 0 && s.stats.winRate !== null);
         const evidence = STRATEGIES.reduce((n, st) => n + h.book.get(edgeKey("R_100", st.id, 5)).paper.n, 0);
         assert.equal(evidence, s.stats.wins + s.stats.losses);
+    });
+
+    it("keeps paging when Deriv caps each history page at 2,000 ticks", () => {
+        const h = build("paper", { pageCap: 2000 });
+        assert.ok(h.snap().core!.historyTicks >= 14_000, `history ${h.snap().core!.historyTicks}`);
+        assert.ok(h.broker.sent.filter((r) => r.ticks_history).length >= 7);
+    });
+
+    it("practice mode never pauses or hits daily limits, so evidence keeps accruing", () => {
+        const h = build("paper");
+        for (let i = 0; i < 12_000; i++) h.tick(i);
+        assert.ok(h.snap().trades.length > PRESETS.balanced.limits.maxTradesPerDay, "more trades than the live daily cap");
+        assert.ok(!h.logs.some((l) => /Paused|Daily|drawdown/i.test(l)), h.logs.filter((l) => /Paused|Daily/i.test(l)).join("|"));
+    });
+
+    it("live mode logs why it is paused (no silent stops)", () => {
+        const book = new EdgeBook();
+        for (const st of STRATEGIES) { const key = edgeKey("R_100", st.id, 5); book.recordBacktest(key, true, 1); for (let k = 0; k < 150; k++) book.recordOutcome(key, "paper", k % 10 < 7, 0.95); }
+        const h = build("live", { book, win: false });
+        for (let i = 0; i < 9000; i++) h.tick(i);
+        assert.ok(h.broker.buys >= 4, `buys ${h.broker.buys}`);
+        assert.ok(h.logs.some((l) => l.startsWith("⏸")), "expected a logged pause/limit reason");
+    });
+
+    it("abort() voids an open practice trade, leaves evidence untouched and fully stops the bot", () => {
+        const h = build("paper");
+        let i = 0;
+        while (i < 6000 && h.snap().phase !== "open") h.tick(i++);
+        assert.equal(h.snap().phase, "open");
+        const before = STRATEGIES.reduce((n, st) => n + h.book.get(edgeKey("R_100", st.id, 5)).paper.n, 0);
+        const tradesBefore = h.snap().trades.length;
+        h.engine.abort("market changed");
+        const s = h.snap();
+        assert.equal(s.phase, "stopped");
+        assert.equal(h.engine.isActive, false);
+        assert.equal(s.trades.length, tradesBefore - 1);
+        assert.equal(STRATEGIES.reduce((n, st) => n + h.book.get(edgeKey("R_100", st.id, 5)).paper.n, 0), before);
     });
 
     it("live mode refuses to trade while no strategy is proven", () => {

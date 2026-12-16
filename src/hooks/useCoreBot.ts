@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { PRESETS, type Mode, type PresetId } from "../core";
 import { clearRisk, loadEdgeBook, loadRisk, saveEdgeBook, saveRisk } from "../lib/coreStore";
 import { CoreEngine } from "../strategy/coreEngine";
-import { EMPTY_SNAPSHOT, type BotEngine, type BotSnapshot } from "../strategy/engine";
+import { EMPTY_SNAPSHOT, type BotSnapshot } from "../strategy/engine";
 import type { ConnectionStatus } from "./useDerivWebSocket";
 
 interface Params {
@@ -24,7 +24,7 @@ interface Params {
 /** Runs the evidence-first engine. Returns a list of problems from `start`; empty means it started. */
 export function useCoreBot({ status, currency, symbol, accountKey, balance, send, addMessageListener, log }: Params) {
     const [snapshot, setSnapshot] = useState<BotSnapshot>(EMPTY_SNAPSHOT);
-    const engineRef = useRef<BotEngine | null>(null);
+    const engineRef = useRef<CoreEngine | null>(null);
     const prevStatus = useRef<ConnectionStatus>(status);
     const balanceRef = useRef<number | null>(balance);
     useEffect(() => {
@@ -75,8 +75,11 @@ export function useCoreBot({ status, currency, symbol, accountKey, balance, send
 
     const stop = useCallback(() => engineRef.current?.stop(), []);
 
+    /** Stops at once (used when the streamed market changes under the bot). */
+    const abort = useCallback((reason: string) => engineRef.current?.abort(reason), []);
+
     /** Clears a saved drawdown halt / loss counters for this account (the user must choose to do this). */
     const resetRisk = useCallback(() => clearRisk(accountKey), [accountKey]);
 
-    return { snapshot, start, stop, resetRisk };
+    return { snapshot, start, stop, abort, resetRisk };
 }

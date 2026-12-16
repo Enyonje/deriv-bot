@@ -93,6 +93,15 @@ export default function SmartBotPanel({ ws, accountType, accountId, symbol, conn
         onRunningChange?.(running);
     }, [running, onRunningChange]);
 
+    // The bot trades one market per session. If the page switches the streamed market, stop instead of idling silently.
+    const abort = bot.abort;
+    const botSymbol = core?.symbol;
+    useEffect(() => {
+        if (running && botSymbol && botSymbol !== symbol) {
+            abort(`You switched the market to ${symbol}, so the bot stopped. It trades one market per session. Press Start to test and trade ${symbol}.`);
+        }
+    }, [running, botSymbol, symbol, abort]);
+
     const liveLocked = mode === "live" && liveBlocked;
     const canStart = connected && !running && !liveLocked;
 
@@ -159,6 +168,7 @@ export default function SmartBotPanel({ ws, accountType, accountId, symbol, conn
                         The stake never increases after a loss.
                     </p>
 
+                    {core?.notice && <p role="status" className="rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 text-sm text-amber-200">{core.notice}</p>}
                     {liveLocked && <p className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-sm text-red-200">Tick the real-money confirmation above to enable Live mode.</p>}
                     {errors.length > 0 && (
                         <ul role="alert" className="list-disc rounded-lg border border-red-500/30 bg-red-500/10 p-3 pl-7 text-sm text-red-200">
