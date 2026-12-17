@@ -43,7 +43,7 @@ export function useCoreBot({ status, currency, symbol, accountKey, balance, send
     }, [status]);
 
     const start = useCallback(
-        (mode: Mode, presetId: PresetId): string[] => {
+        (mode: Mode, presetId: PresetId, horizonTicks?: number): string[] => {
             if (status !== "connected") return ["Connect to Deriv first."];
             if (!currency) return ["Waiting for the account currency from Deriv. Try again in a moment."];
             if (engineRef.current?.isActive) return ["The bot is already running."];
@@ -53,7 +53,7 @@ export function useCoreBot({ status, currency, symbol, accountKey, balance, send
                 symbol,
                 currency,
                 mode,
-                preset: PRESETS[presetId],
+                preset: { ...PRESETS[presetId], horizonTicks: horizonTicks ?? PRESETS[presetId].horizonTicks },
                 send,
                 log,
                 onChange: setSnapshot,

@@ -8,3 +8,4 @@ export * from "./edge-book";
 export * from "./risk";
 export * from "./presets";
 export * from "./decision";
+export * from "./market-scan";

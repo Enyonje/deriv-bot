@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import BotPanel from "../../components/BotPanel";
 import SmartBotPanel from "../../components/SmartBotPanel";
+import MarketScannerPanel from "../../components/MarketScannerPanel";
 import LiveMarketPanel from "../../components/LiveMarketPanel";
 import { useCandles } from "../../hooks/useCandles";
 import { useUnifiedAnalysis } from "../../hooks/useUnifiedAnalysis";
@@ -206,7 +207,8 @@ export default function DerivBotPage() {
   const ws = useDerivWebSocket();
 
   const [botRunning, setBotRunning] = useState(false);
-  const [panel, setPanel] = useState<"smart" | "advanced">("smart");
+  const [panel, setPanel] = useState<"smart" | "scanner" | "advanced">("smart");
+  const [practiceHorizon, setPracticeHorizon] = useState<number | undefined>(undefined);
   const [profile, setProfile] = useState<Profile>("strict");
   const [liveAcknowledged, setLiveAcknowledged] = useState(false);
 
@@ -562,6 +564,7 @@ export default function DerivBotPage() {
             {(
               [
                 ["smart", "Smart bot", "Proof first, recommended"],
+                ["scanner", "Market scanner", "Best payout and edge search"],
                 ["advanced", "Advanced", "Classic settings"],
               ] as const
             ).map(([id, label, hint]) => (
@@ -581,7 +584,16 @@ export default function DerivBotPage() {
             ))}
           </div>
 
-          {panel === "smart" ? (
+          {panel === "scanner" ? (
+            <MarketScannerPanel
+              ws={ws}
+              onPractice={(symbol, horizon) => {
+                ws.changeSymbol(symbol);
+                setPracticeHorizon(horizon);
+                setPanel("smart");
+              }}
+            />
+          ) : panel === "smart" ? (
             <SmartBotPanel
               ws={ws}
               accountType={account.accountType}
@@ -589,6 +601,7 @@ export default function DerivBotPage() {
               symbol={liveSymbol}
               connected={connected}
               liveBlocked={isRealAccount && !liveAcknowledged}
+              horizonTicks={practiceHorizon}
               onRunningChange={setBotRunning}
             />
           ) : (

@@ -17,6 +17,8 @@ interface Props {
     connected: boolean;
     /** Real account without the acknowledgement ticked: blocks live mode only. */
     liveBlocked: boolean;
+    /** Contract length chosen elsewhere (e.g. by the market scanner). Defaults to the preset's. */
+    horizonTicks?: number;
     onRunningChange?: (running: boolean) => void;
 }
 
@@ -66,7 +68,7 @@ function ProofRow({ e }: { e: CoreEdgeRow }) {
     );
 }
 
-export default function SmartBotPanel({ ws, accountType, accountId, symbol, connected, liveBlocked, onRunningChange }: Props) {
+export default function SmartBotPanel({ ws, accountType, accountId, symbol, connected, liveBlocked, horizonTicks, onRunningChange }: Props) {
     const [mode, setMode] = useState<Mode>("paper");
     const [presetId, setPresetId] = useState<PresetId>("balanced");
     const [errors, setErrors] = useState<string[]>([]);
@@ -106,10 +108,11 @@ export default function SmartBotPanel({ ws, accountType, accountId, symbol, conn
     const canStart = connected && !running && !liveLocked;
 
     function handleStart() {
-        setErrors(bot.start(mode, presetId));
+        setErrors(bot.start(mode, presetId, horizonTicks));
     }
 
     const preset = PRESETS[presetId];
+    const horizon = horizonTicks ?? preset.horizonTicks;
     const settled = snap.trades.filter((t) => t.result === "won" || t.result === "lost");
 
     return (
@@ -164,7 +167,7 @@ export default function SmartBotPanel({ ws, accountType, accountId, symbol, conn
                     </fieldset>
 
                     <p className="text-xs leading-relaxed text-slate-400">
-                        {preset.label}: {preset.horizonTicks}-tick contracts on {symbol}. Drawdown stop at −{preset.limits.maxDrawdownPct}% from peak, pause for {preset.limits.pauseMinutesAfterStreak} min after {preset.limits.maxConsecutiveLosses} losses in a row.
+                        {preset.label}: {horizon}-tick contracts on {symbol}. Drawdown stop at −{preset.limits.maxDrawdownPct}% from peak, pause for {preset.limits.pauseMinutesAfterStreak} min after {preset.limits.maxConsecutiveLosses} losses in a row.
                         The stake never increases after a loss.
                     </p>
 

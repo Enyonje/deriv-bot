@@ -74,10 +74,16 @@ presets.ts      Cautious / Balanced / Active replace ~25 raw settings
 | 2 | `CoreEngine` (`src/strategy/coreEngine.ts`): same `BotEngine` contract as the legacy engines, decisions via `core.decide()`; loads up to 15k ticks of history, backtests every strategy at start, paper trading with backtest-identical fills, live trading gated on proof with quote re-validation before every buy; `/api/agents/decision` now previews `core.decide()` | **Done** |
 | 3 | Persistence: `EdgeBook` in localStorage (per browser); `RiskGuard` snapshot per account (daily loss / drawdown halt survive reloads) | **Done (browser)**; server-side store is part of phase 5 |
 | 4 | `SmartBotPanel` (mode + 3 presets + "why it traded / didn't" checklist + per-strategy proof meters) is the default terminal panel; the legacy `BotPanel` is the "Advanced" tab (locked while either bot runs) | **Done**; delete legacy modules after a soak period |
+| 4b | **Market scanner** (`src/strategy/marketScan.ts`, `src/core/market-scan.ts`, `MarketScannerPanel`): quotes Higher and Lower for every market and contract length (worse side sets break-even), skips closed and no-tick-contract markets after two requests, pages tick history, backtests every strategy with confidence corrected for the TOTAL number of tests in the scan, ranks by evidence or by best payout, exports CSV, and hands a chosen market to the Smart bot ("Practice this") | **Done** |
 | 5 | Rewrite `worker/` (missing from this repo) so paper + live run 24/7 server-side using `decide()` with a persistent EdgeBook | Next |
 | 6 | Delete `agents/unified-analyst`, `strategy/strategies.ts`, `strategy/strategy.ts`, duplicate indicators, and the 6 stale legacy tests | After soak |
 
+### How the scanner stays honest
+Scanning 25 markets x 3 strategies is 75 chances to get lucky. Each backtest therefore uses a Bonferroni-adjusted confidence (e.g. 1 - 0.05/75), which keeps the chance that ANY market passes by luck at or below 5%. A pass is only a shortlist entry: the Smart bot still requires 100+ forward practice trades before live money, which also removes selection bias because those trades are new data.
+
 ### Known limits (be honest with users)
+- The scanner covers tick contracts only (synthetic indices and anything else that offers tick durations). Minute-based contracts on forex and commodities need candle history and duration-unit support in the engine (next).
+- Scans are rate-limited by Deriv; a Standard scan of the synthetic indices takes a few minutes.
 - Paper evidence accrues only while the browser tab is open (until phase 5).
 - Evidence is per symbol, strategy and contract length; changing market restarts the proof.
 - Live mode records outcomes only for proven strategies, so evidence for the others grows only in Practice mode.
