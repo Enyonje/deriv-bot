@@ -11,7 +11,8 @@
     "worker:check": "tsc -p worker/tsconfig.json",
     "test": "tsx --test tests/*.test.ts",
     "edge:report": "tsx scripts/edge-report.ts",
-    "test:core": "tsx --test tests/core.test.ts"
+    "test:core": "tsx --test tests/core.test.ts",
+    "demo:overfit": "tsx scripts/overfit-demo.ts"
   },
   "dependencies": {
     "next": "16.4.3",

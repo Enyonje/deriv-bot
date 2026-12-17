@@ -22,6 +22,11 @@ export interface Strategy {
     readonly regimes: readonly Regime[];
     /** Ticks of history required before the strategy can speak. */
     readonly minHistory: number;
+    /**
+     * True for strategies that cannot be replayed on history (e.g. the AI trader). They skip the backtest stage
+     * and must instead earn a longer forward track record before they may trade real money.
+     */
+    readonly forwardOnly?: boolean;
     /** Pure function of the price window (oldest first, last = current tick). */
     signal(prices: readonly number[]): Signal | null;
 }

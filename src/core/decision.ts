@@ -1,4 +1,4 @@
-import { edgeKey, type EdgeAssessment, type EdgeBook } from "./edge-book";
+import { edgeKey, proofFor, type EdgeAssessment, type EdgeBook } from "./edge-book";
 import { classifyRegime, type RegimeReading } from "./regime";
 import type { RiskGuard } from "./risk";
 import { STRATEGIES } from "./strategies";
@@ -83,7 +83,7 @@ export function decide(input: DecideInput): Decision {
 
     // Evidence gate: choose the candidate with the best measured margin that is allowed in this mode.
     const scored = fired.map((f) => {
-        const edge = input.edgeBook.assess(edgeKey(input.symbol, f.s.id, input.horizonTicks), input.payoutRatio);
+        const edge = input.edgeBook.assess(edgeKey(input.symbol, f.s.id, input.horizonTicks), input.payoutRatio, proofFor(f.s));
         const allowed = input.mode === "live" ? edge.status === "proven" : edge.status !== "retired";
         return { ...f, edge, allowed };
     });

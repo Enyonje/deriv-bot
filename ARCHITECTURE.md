@@ -92,3 +92,8 @@ Scanning 25 markets x 3 strategies is 75 chances to get lucky. Each backtest the
 
 ## 7. Marketing that survives scrutiny
 Do not advertise win rates or profit. Advertise: "Proof before risk", "no martingale", "hard daily and drawdown stops", "every trade explained", "paper-trade free". Profit claims invite regulatory trouble (Kenya's CMA, and Deriv's own affiliate rules) and refund disputes; transparency is the differentiator no competitor offers.
+
+## 8. Why there is no "winning strategy" in this repo (read before adding one)
+`npm run demo:overfit` searches 280 strategy variants on fair random walks (no edge exists by construction). The best-looking variants "win" about 58% in the backtest, then 49-54% on fresh data (noise around 50%); the correct multiple-testing bar passes none. Any strategy that "passes" without that correction is a fluke that will lose live. Even a real 1-point edge over break-even would need ~15,000 trades to confirm and earns about 1 cent per $1 staked.
+
+Parked work: the AI-trader foundation (`src/core/ai-advisor.ts`, `/api/ai/advise`, forward-only proof in `EdgeBook`) is built and tested but not yet wired into the engine or UI.

@@ -9,3 +9,4 @@ export * from "./risk";
 export * from "./presets";
 export * from "./decision";
 export * from "./market-scan";
+export * from "./ai-advisor";
